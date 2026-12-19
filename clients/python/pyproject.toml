@@ -1,0 +1,9 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quantdesk"
+version = "1.0.0"
+description = "Python client for the QuantDesk API"
+requires-python = ">=3.8"
