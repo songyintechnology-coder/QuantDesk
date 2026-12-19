@@ -51,6 +51,14 @@ button,select,input{font:inherit;color:inherit}
 .btn.sm{min-height:36px;padding:0 12px;font-size:14px}
 .btn.danger{background:transparent;color:var(--dn);border:1px solid var(--line)}
 .btn[disabled]{opacity:.5;cursor:not-allowed}
+/* "Run now": green go button with a soft glow, so it stands apart from Analyse (yellow) and Backtest (outline) */
+.btn.go{background:linear-gradient(135deg,#13994f,#0b6b35);color:#fff;box-shadow:0 4px 14px rgba(15,138,69,.35),inset 0 1px 0 rgba(255,255,255,.18)}
+.btn.go:hover{filter:brightness(1.1);box-shadow:0 6px 20px rgba(15,138,69,.5),inset 0 1px 0 rgba(255,255,255,.18)}
+.btn.go svg{width:14px;height:14px;fill:currentColor}
+.btn.go.live{background:linear-gradient(135deg,#0b6b35,#08502a)}
+.btn.go.live i{width:8px;height:8px;border-radius:50%;background:#7dffb3;animation:pulse 1.8s infinite}
+.cf{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 16px;font-size:15px;background:var(--panel);border-radius:12px;padding:14px 16px}
+.cf span{color:var(--mute)}.cf b{text-align:right;font-variant-numeric:tabular-nums}
 :focus-visible{outline:3px solid var(--c1);outline-offset:2px}
 input,select,textarea{min-height:44px;font-size:16px;padding:8px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);width:100%}
 label{display:flex;flex-direction:column;gap:4px;font-size:14px;color:var(--mute)}

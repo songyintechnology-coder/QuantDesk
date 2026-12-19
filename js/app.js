@@ -313,7 +313,7 @@ VIEWS.opportunities = (el) => {
     ${o.kind === 'option' ? `<div><b>${esc(o.strategy)}</b> · ${esc(o.expiry)}<br><span class="mute">${o.legs.map(esc).join(' / ')}</span></div><div class="levels" style="grid-template-columns:repeat(3,minmax(0,1fr))"><div><small>${o.netPremium >= 0 ? 'Net debit' : 'Net credit'}</small><b>${fp(Math.abs(o.netPremium))}</b></div><div><small>IV</small><b>${(o.iv * 100).toFixed(0)}%</b></div><div><small>IV rank</small><b>${(o.ivRank * 100).toFixed(0)}%</b></div></div>`
       : `<div class="levels" style="grid-template-columns:repeat(3,minmax(0,1fr))"><div><small>Entry</small><b>${fp(o.entry)}</b></div><div><small>Stop</small><b class="dn">${fp(o.stop)}</b></div><div><small>Target</small><b class="up">${fp(o.target)}</b></div></div>`}
     <ul>${o.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>
-    <div class="row"><a class="btn sm" href="#asset-${esc(o.s)}">Analyse</a><a class="btn sm ghost" href="#backtest" data-bt="${esc(o.s)}">Backtest</a>${o.kind !== 'option' && o.side === 'long' ? `<button class="btn sm ghost" type="button" data-run="${esc(o.id)}" title="Start a demo bot that buys now and sells at the stop or target">Run now</button>` : ''}</div></article>`;
+    <div class="row"><a class="btn sm" href="#asset-${esc(o.s)}">Analyse</a><a class="btn sm ghost" href="#backtest" data-bt="${esc(o.s)}">Backtest</a>${o.kind !== 'option' && o.side === 'long' ? `<button class="btn sm go" type="button" data-run="${esc(o.id)}" title="Start a demo bot that buys now and sells at the stop or target"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z"/></svg>Run now</button>` : ''}</div></article>`;
   const draw = () => {
     const O = S.snap.opps, list = O.items.filter((o) => f === 'all' || o.side === f || o.kind === f || o.type === f);
     $('#oSub').textContent = `${O.items.length} ideas from the scan at ${hhmm(O.t)} (${O.reason}). Ranked by confidence across technical, fundamental, news and volume factors.`;
@@ -323,12 +323,13 @@ VIEWS.opportunities = (el) => {
       if (b.dataset.bot) { location.hash = '#bots'; return; }
       const o = S.snap.opps.items.find((x) => x.id === b.dataset.run); if (!o) return;
       if (S.api.mode === 'server' && !S.user) return accountDialog();
-      b.disabled = true; b.textContent = 'Starting…';
+      const capital = await confirmRun(o); if (!capital) return;
+      const label = b.innerHTML; b.disabled = true; b.textContent = 'Starting…';
       try {
-        const bot = await S.api.createBot({ name: `${o.s} idea`, mode: 'demo', source: 'idea', idea: { s: o.s, stop: o.stop, target: o.target }, symbols: [o.s], capital: +F('bot', 'capital', 10000) || 10000, maxPositions: 1, strategy: 'multi_factor' });
-        toast(`${bot.name} is running with ${money(bot.cash)} demo money; it buys ${o.s} now and sells at ${fp(o.stop)} or ${fp(o.target)}`);
-        b.dataset.bot = bot.id; b.textContent = 'Running · view bot';
-      } catch (err) { onError(err); b.textContent = 'Run now'; }
+        const bot = await S.api.createBot({ name: `${o.s} idea`, mode: 'demo', source: 'idea', idea: { s: o.s, stop: o.stop, target: o.target }, symbols: [o.s], capital, maxPositions: 1, strategy: 'multi_factor' });
+        toast(`${bot.name} is running with ${money(capital)} demo money; it buys ${o.s} now and sells at ${fp(o.stop)} or ${fp(o.target)}`);
+        b.dataset.bot = bot.id; b.classList.add('live'); b.innerHTML = '<i></i>Running · view bot';
+      } catch (err) { onError(err); b.innerHTML = label; }
       b.disabled = false;
     }));
   };
@@ -338,6 +339,34 @@ VIEWS.opportunities = (el) => {
   $('#scanNow').onclick = async () => { try { const o = await S.api.scan(); if (S.api.mode !== 'server') S.snap.opps = o; else S.snap.opps = (await S.api.snapshot()).opps; draw(); toast('Scan complete'); } catch (e) { onError(e); } };
   S.hooks.tick = next; S.hooks.opps = draw;
 };
+
+// Confirmation before "Run now": shows the trade the bot will make and lets the capital be changed.
+// Resolves to the capital to use, or null if cancelled.
+function confirmRun(o) {
+  return new Promise((resolve) => {
+    const d = $('#dlg'), q = (x) => +x.toFixed(4);
+    let done = false; const finish = (v) => { if (done) return; done = true; d.onclose = null; d.close(); resolve(v); };
+    d.innerHTML = `<form id="runF"><h2>Run ${esc(o.s)} idea now?</h2>
+      <p class="mute" style="margin:0;font-size:14px">A demo bot buys ${esc(o.n)} at the current price, then sells automatically at the stop or the target.</p>
+      <label>Demo capital ($)<input id="run-cap" type="number" min="100" max="10000000" step="100" value="${+F('bot', 'capital', 10000) || 10000}" required></label>
+      <div class="cf" id="runSum"></div>
+      <p class="mute" style="margin:0;font-size:13px">Simulated money only. Nothing is sent to a broker.</p>
+      <div class="row" style="justify-content:flex-end"><button class="btn ghost" type="button" id="runNo">Cancel</button><button class="btn go" type="submit" id="runYes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z"/></svg>Confirm and run</button></div></form>`;
+    const sum = () => {
+      const cap = +$('#run-cap', d).value || 0, price = S.q[o.s]?.p ?? o.entry, crypto = S.meta[o.s]?.type === 'crypto';
+      let qty = (cap * 0.98) / price; qty = crypto ? Math.floor(qty * 1e4) / 1e4 : Math.floor(qty);
+      const ok = qty * price >= 10;
+      $('#runSum', d).innerHTML = `<span>Buys</span><b>${ok ? `${q(qty)} ${esc(o.s)} ≈ ${money(qty * price)}` : '—'}</b><span>Price now</span><b>${fp(price)}</b>
+        <span>Stop</span><b class="dn">${fp(o.stop)} (${ok ? money((o.stop - price) * qty) : '—'})</b><span>Target</span><b class="up">${fp(o.target)} (${ok ? '+' + money((o.target - price) * qty) : '—'})</b>`;
+      $('#runYes', d).disabled = !ok || cap < 100;
+    };
+    $('#run-cap', d).oninput = sum; sum();
+    $('#runNo', d).onclick = () => finish(null);
+    d.onclose = () => finish(null);
+    $('#runF', d).onsubmit = (e) => { e.preventDefault(); const cap = Math.round(+$('#run-cap', d).value); finish(cap >= 100 ? cap : null); };
+    d.showModal(); $('#runYes', d).focus();
+  });
+}
 
 // ---------- trading signals ----------
 VIEWS.signals = (el) => {
