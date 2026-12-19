@@ -313,12 +313,24 @@ VIEWS.opportunities = (el) => {
     ${o.kind === 'option' ? `<div><b>${esc(o.strategy)}</b> · ${esc(o.expiry)}<br><span class="mute">${o.legs.map(esc).join(' / ')}</span></div><div class="levels" style="grid-template-columns:repeat(3,minmax(0,1fr))"><div><small>${o.netPremium >= 0 ? 'Net debit' : 'Net credit'}</small><b>${fp(Math.abs(o.netPremium))}</b></div><div><small>IV</small><b>${(o.iv * 100).toFixed(0)}%</b></div><div><small>IV rank</small><b>${(o.ivRank * 100).toFixed(0)}%</b></div></div>`
       : `<div class="levels" style="grid-template-columns:repeat(3,minmax(0,1fr))"><div><small>Entry</small><b>${fp(o.entry)}</b></div><div><small>Stop</small><b class="dn">${fp(o.stop)}</b></div><div><small>Target</small><b class="up">${fp(o.target)}</b></div></div>`}
     <ul>${o.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>
-    <div class="row"><a class="btn sm" href="#asset-${esc(o.s)}">Analyse</a><a class="btn sm ghost" href="#backtest" data-bt="${esc(o.s)}">Backtest</a></div></article>`;
+    <div class="row"><a class="btn sm" href="#asset-${esc(o.s)}">Analyse</a><a class="btn sm ghost" href="#backtest" data-bt="${esc(o.s)}">Backtest</a>${o.kind !== 'option' && o.side === 'long' ? `<button class="btn sm ghost" type="button" data-run="${esc(o.id)}" title="Start a demo bot that buys now and sells at the stop or target">Run now</button>` : ''}</div></article>`;
   const draw = () => {
     const O = S.snap.opps, list = O.items.filter((o) => f === 'all' || o.side === f || o.kind === f || o.type === f);
     $('#oSub').textContent = `${O.items.length} ideas from the scan at ${hhmm(O.t)} (${O.reason}). Ranked by confidence across technical, fundamental, news and volume factors.`;
     $('#ol').innerHTML = list.map(card).join('') + (O.locked ? `<div class="locked"><h3>${O.locked} more ideas</h3><p>Pro unlocks every opportunity and options strategy.</p><a class="btn" href="#plans">Upgrade</a></div>` : '') || '<p class="mute">No ideas match this filter.</p>';
     $$('[data-bt]', el).forEach((a) => (a.onclick = () => { S.forms.bt = { ...(S.forms.bt || {}), symbol: a.dataset.bt }; store.set('forms', S.forms); }));
+    $$('[data-run]', el).forEach((b) => (b.onclick = async () => {
+      if (b.dataset.bot) { location.hash = '#bots'; return; }
+      const o = S.snap.opps.items.find((x) => x.id === b.dataset.run); if (!o) return;
+      if (S.api.mode === 'server' && !S.user) return accountDialog();
+      b.disabled = true; b.textContent = 'Starting…';
+      try {
+        const bot = await S.api.createBot({ name: `${o.s} idea`, mode: 'demo', source: 'idea', idea: { s: o.s, stop: o.stop, target: o.target }, symbols: [o.s], capital: +F('bot', 'capital', 10000) || 10000, maxPositions: 1, strategy: 'multi_factor' });
+        toast(`${bot.name} is running with ${money(bot.cash)} demo money; it buys ${o.s} now and sells at ${fp(o.stop)} or ${fp(o.target)}`);
+        b.dataset.bot = bot.id; b.textContent = 'Running · view bot';
+      } catch (err) { onError(err); b.textContent = 'Run now'; }
+      b.disabled = false;
+    }));
   };
   const next = () => { const left = (S.snap.ticksPerDay - (S.snap.tickN % S.snap.ticksPerDay)) * S.snap.tickMs; $('#nextScan').textContent = `Next automatic scan in ${Math.floor(left / 60000)}m ${Math.floor((left % 60000) / 1000)}s`; };
   draw(); next();

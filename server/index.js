@@ -178,6 +178,11 @@ route('POST', 'bots', ({ user, body }) => {
   if (platform.botList(user.id).length >= f.demoBots) throw upgrade(`Your plan allows ${f.demoBots} demo bot${f.demoBots === 1 ? '' : 's'}. Upgrade for more.`);
   const capital = Math.min(1e7, Math.max(100, +body.capital || 10000));
   const { id, owner, status, log, trades, curve, meta, taken, since, broker, createdAt, ...cfg } = body; // only settings come from the browser
+  if (cfg.source === 'idea') { // "Run now" on a daily opportunity: one long trade with its own stop and target
+    const s = String(cfg.idea?.s || '').toUpperCase(), stop = +cfg.idea?.stop, target = +cfg.idea?.target;
+    if (!platform.market.get(s) || !(stop > 0) || !(target > stop)) throw err(400, 'That trade idea is not valid any more; run a new scan');
+    Object.assign(cfg, { idea: { s, stop, target }, symbols: [s], maxPositions: 1 });
+  }
   const b = platform.createBot({ ...cfg, name: String(cfg.name || 'Bot').slice(0, 40), capital, mode: 'demo', owner: user.id, evalEvery: 3 });
   platform.botAction(b.id, 'start'); save(); return b.summary(platform.market);
 });

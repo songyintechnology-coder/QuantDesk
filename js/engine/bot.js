@@ -37,13 +37,17 @@ export class Bot {
     this.taken = new Set(cfg.taken || []); this.since = cfg.since || 0; // signal ids already traded, earliest signal time accepted
   }
   note(kind, msg) { const e = { t: Date.now(), kind, msg }; this.log.unshift(e); if (this.log.length > 200) this.log.pop(); return e; }
-  get label() { return this.cfg.source === 'signals' ? `Signal follower (confidence ${this.cfg.minConfidence}+)` : this.strat.name; }
+  get label() {
+    if (this.cfg.source === 'idea') { const d = this.cfg.idea || {}, f = (x) => (+x).toFixed(x < 5 ? 4 : 2); return `Trade idea: ${d.s} long, stop ${f(d.stop)}, target ${f(d.target)}`; }
+    return this.cfg.source === 'signals' ? `Signal follower (confidence ${this.cfg.minConfidence}+)` : this.strat.name;
+  }
   start() { if (!this.since) this.since = Date.now(); this.status = 'running'; return this.note('info', `Started in ${this.cfg.mode} mode with ${this.label}`); }
   stop() { this.status = 'stopped'; return this.note('info', 'Stopped'); }
   prices(market) { return Object.fromEntries(this.cfg.symbols.map((s) => [s, market.get(s)?.candles.at(-1).c])); }
 
   async step(market, signals) {
     if (this.status !== 'running' || this.busy) return [];
+    if (this.cfg.source === 'idea') return this.stepIdea(market);
     if (this.cfg.source === 'signals') return this.stepSignals(market, signals);
     this.n++; const ev = [], prices = this.prices(market);
     if (this.n % 2 === 0) { this.curve.push({ t: Date.now(), v: this.broker.equity(prices) }); if (this.curve.length > 600) this.curve.splice(0, this.curve.length - 600); }
@@ -112,6 +116,42 @@ export class Bot {
         if (o) this.meta[s] = { stop: sig.stop, take: sig.target, entry: o.price, sigId: sig.id, at: Date.now() };
       }
       if (this.taken.size > 500) this.taken = new Set([...this.taken].slice(-300));
+      this.errs = 0;
+    } catch (e) { this.fail(e, ev); }
+    finally { this.busy = false; }
+    return ev;
+  }
+  // Idea mode ("Run now" on a daily opportunity): buy the idea straight away with the bot's capital,
+  // then sell when the price reaches the idea's stop or target, and stop the bot.
+  async stepIdea(market) {
+    this.n++; const ev = [], prices = this.prices(market), { s, stop, target } = this.cfg.idea || {};
+    if (this.n % 2 === 0) { this.curve.push({ t: Date.now(), v: this.broker.equity(prices) }); if (this.curve.length > 600) this.curve.splice(0, this.curve.length - 600); }
+    const m = market.get(s), price = prices[s]; if (!m || !(price > 0)) return ev;
+    this.busy = true;
+    try {
+      await this.syncBroker(ev);
+      const pos = this.broker.positions[s], mt = (this.meta[s] ||= {});
+      if (pos?.qty > 0) {
+        const reason = price <= mt.stop ? 'stop loss' : price >= mt.take ? 'take profit' : null;
+        if (reason) {
+          const o = await this.order(s, 'sell', pos.qty, price, ev, reason);
+          if (o) {
+            const pnl = (o.price - pos.avg) * o.qty - o.fee;
+            this.trades.unshift({ s, entry: pos.avg, exit: o.price, qty: o.qty, pnl, ret: o.price / pos.avg - 1, reason, t: o.t });
+            this.meta[s] = { done: true }; this.status = 'stopped'; ev.push(this.note('info', `Idea closed by ${reason}; bot stopped`));
+          }
+        }
+      } else if (!mt.done) {
+        if (!(price > stop && price < target)) {
+          this.meta[s] = { done: true }; this.status = 'stopped';
+          ev.push(this.note('info', `Not bought: ${s} at ${price.toFixed(2)} is already ${price <= stop ? 'at or below the stop' : 'at or above the target'}; bot stopped`));
+        } else {
+          let qty = (Math.min(this.cfg.capital, this.broker.cash) * 0.98) / price;
+          qty = m.type === 'stock' ? Math.floor(qty) : Math.floor(qty * 1e4) / 1e4;
+          if (qty * price < 10) { this.status = 'stopped'; ev.push(this.note('error', `Capital is too small to buy ${s}; bot stopped`)); }
+          else { const o = await this.order(s, 'buy', qty, price, ev, 'trade idea, run now'); if (o) this.meta[s] = { stop, take: target, entry: o.price, at: Date.now() }; }
+        }
+      }
       this.errs = 0;
     } catch (e) { this.fail(e, ev); }
     finally { this.busy = false; }

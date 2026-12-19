@@ -61,6 +61,16 @@ try {
     assert.equal((await call('POST', `bots/${b.id}/stop`)).status, 'stopped');
     await call('DELETE', 'bots/' + b.id);
   });
+  await test('run now: idea bot buys straight away', async () => {
+    const o = (await call('GET', 'snapshot')).opps.items.find((x) => x.kind === 'trade' && x.side === 'long');
+    await call('POST', 'bots', { name: 'bad', source: 'idea', idea: { s: o.s, stop: 10, target: 5 } }, 400);
+    const b = await call('POST', 'bots', { name: `${o.s} idea`, source: 'idea', idea: { s: o.s, stop: o.stop, target: o.target }, capital: 10000 });
+    assert.deepEqual(b.symbols, [o.s]);
+    let d; for (let i = 0; i < 30; i++) { await new Promise((r) => setTimeout(r, 200)); d = await call('GET', 'bots/' + b.id); if (d.positions.length || d.status === 'stopped') break; }
+    assert.ok(d.positions.length === 1 || d.status === 'stopped', 'bought or stopped with a reason');
+    console.log('     idea bot:', d.lastLog?.msg);
+    await call('DELETE', 'bots/' + b.id);
+  });
   await test('brokers list and bad keys are rejected', async () => {
     const bk = await call('GET', 'brokers'); assert.equal(bk.access, 'paper'); assert.ok(bk.providers.length);
     await call('POST', 'brokers', { provider: 'alpaca', env: 'live', creds: { key: 'x'.repeat(20), secret: 'y'.repeat(40) } }, 403);
