@@ -121,7 +121,7 @@ function route() {
   for (const c of S.charts) c.destroy(); S.charts = []; S.hooks = {};
   const h = (location.hash || '#dashboard').slice(1), [name, arg] = h.split(/-(.+)/);
   const v = VIEWS[name] ? name : 'dashboard';
-  for (const a of $$('#nav a')) { a.classList.toggle('on', a.dataset.v === (v === 'asset' ? 'markets' : v)); }
+  for (const a of $$('#nav a')) { a.classList.toggle('on', a.dataset.v === ({ asset: 'markets', connect: 'bots' }[v] || v)); }
   if (v === 'signals') { S.unseen = 0; badge(); }
   const el = $('#view'); el.innerHTML = ''; S.view = v; scrollTo(0, 0);
   Promise.resolve(VIEWS[v](el, arg)).catch((e) => onError(e, el));
@@ -605,9 +605,9 @@ VIEWS.bots = async (el) => {
   const conns = bk?.connections || [], modeSel = F('bot', 'mode', 'demo');
   let st = stratBy(F('bot', 'strategy', 'multi_factor')), bots = [], sel = null;
   const chosen = F('bot', 'symbols', ['NVDA', 'BTC', 'ETH']);
-  el.innerHTML = `<div class="head"><div><h1>Trading bots</h1><p>Bots run on the server around the clock, evaluating their strategy on every update with ATR-based position sizing, trailing stops and take-profit targets. Run them on demo money or connect your own broker account.</p></div></div>
+  el.innerHTML = `<div class="head"><div><h1>Bots &amp; brokers</h1><p>Bots run on the server around the clock, evaluating their strategy on every update with ATR-based position sizing, trailing stops and take-profit targets. Run them on demo money or in your own broker account, and use the same signals from your own code with an API key.</p></div></div>
   ${S.api.mode === 'preview' ? '<div class="banner"><b>Preview mode</b> Bots run in this browser tab with demo money. Start the QuantDesk server for always-on bots, accounts and live broker trading.</div>' : !S.user ? '<div class="banner"><b>Sign in</b> to create and run your own bots. <button class="btn sm dark" type="button" id="bSign">Sign in</button></div>' : ''}
-  <section class="card row between" style="margin-bottom:16px;gap:12px"><span><b>Trade in your own broker account</b><br><span class="mute" style="font-size:14px">${conns.length ? `${conns.length} broker account${conns.length > 1 ? 's' : ''} connected. Pick one as the bot's account below.` : 'Connect Alpaca, Tiger Brokers or Binance with your API key, then pick it as the bot\'s account.'}</span></span><a class="btn sm" href="#connect">${conns.length ? 'Manage brokers' : 'Connect a broker'}</a></section>
+  <section class="card row between" style="margin-bottom:16px;gap:12px"><span><b>Trade in your own broker account</b><br><span class="mute" style="font-size:14px">${conns.length ? `${conns.length} broker account${conns.length > 1 ? 's' : ''} connected. Pick one as the bot's account below.` : 'Connect Alpaca, Tiger Brokers or Binance with your API key, then pick it as the bot\'s account.'}</span></span><button class="btn sm" type="button" id="toBrk">${conns.length ? 'Manage brokers' : 'Connect a broker'}</button></section>
   <section class="card" style="margin-bottom:16px"><h2>New bot</h2><form id="botF" class="form">
     <label>Name<input name="name" id="bot-name" value="${esc(F('bot', 'name', 'Alpha bot'))}" maxlength="40"></label>
     <label>Account<select name="mode" id="bot-mode"><option value="demo">Demo money (simulated)</option>${conns.map((c) => `<option value="${esc(c.id)}" ${modeSel === c.id ? 'selected' : ''}>${esc(c.label)} · ${esc(c.providerName)} ${c.real ? 'REAL MONEY' : esc(c.envLabel.toLowerCase())}</option>`).join('')}</select></label>
@@ -626,7 +626,14 @@ VIEWS.bots = async (el) => {
     <p class="mute" id="srcNote" style="grid-column:1/-1;margin:0;font-size:14px"></p>
     <button class="btn" type="submit">Create and start bot</button></form>
     <p class="mute" style="font-size:14px;margin:10px 0 0" id="acctNote"></p></section>
-  <div class="bots" id="bl"></div><div id="bd" style="margin-top:16px"></div>`;
+  <div class="bots" id="bl"></div><div id="bd" style="margin-top:16px"></div>
+  <h2 id="brokers" style="margin:28px 0 12px">Brokers &amp; API</h2>
+  <div class="grid g3" style="margin-bottom:16px">${[['1', 'Create an API key at your broker', 'Alpaca, Tiger Brokers or Binance. Give it trading permission only, never withdrawals. Start with a paper or testnet account.'], ['2', 'Add it below', 'QuantDesk tests the key with your broker, then stores it encrypted. It is never shown again.'], ['3', 'Pick it for a bot', 'In New bot above, choose the account. Each bot spends only its own capital and sells only what it bought.']].map(([n, h, t]) => `<section class="card"><span class="tag acc">Step ${n}</span><h3 style="margin:10px 0 6px">${h}</h3><p class="mute" style="font-size:14px;margin:0">${t}</p></section>`).join('')}</div>
+  <section class="card" id="brk" style="margin-bottom:16px"></section>
+  <section class="card" id="pyApi"></section>`;
+  brokerCard($('#brk'), bk, () => route());
+  pyCard($('#pyApi'));
+  $('#toBrk').onclick = () => $('#brokers').scrollIntoView({ behavior: 'smooth' });
   const sb = $('#bSign'); if (sb) sb.onclick = () => accountDialog();
   const form = $('#botF');
   const srcVis = () => { const v = $('#bot-source').value; for (const x of $$('[data-src]', form)) x.style.display = x.dataset.src === v ? (x.id === 'botP' ? 'contents' : '') : 'none'; $('#srcNote').textContent = v === 'signals' ? 'Buys new buy signals on the ticked symbols that meet the minimum confidence, using each signal\'s own stop and target. Sells when the stop or target is hit, the signal closes, or a qualifying sell signal fires. Long only.' : ''; };
@@ -693,18 +700,9 @@ VIEWS.bots = async (el) => {
   let n = 0; S.hooks.tick = () => { if (sel && ++n % 6 === 0) detail(sel); };
 };
 
-// ---------- brokers & API ----------
-VIEWS.connect = async (el) => {
-  let bk = null; if (S.api.mode === 'server' && S.user) { try { bk = await S.api.brokers(); } catch {} }
-  el.innerHTML = `<div class="head"><div><h1>Brokers &amp; API</h1><p>Connect your broker so bots trade in your own account, and create API keys to use QuantDesk signals in your own code.</p></div></div>
-  <div class="grid g3" style="margin-bottom:16px">${[['1', 'Create an API key at your broker', 'Alpaca, Tiger Brokers or Binance. Give it trading permission only, never withdrawals. Start with a paper or testnet account.'], ['2', 'Add it here', 'QuantDesk tests the key with your broker, then stores it encrypted. It is never shown again.'], ['3', 'Pick it for a bot', 'On Trading bots, choose the account. Each bot spends only its own capital and sells only what it bought.']].map(([n, h, t]) => `<section class="card"><span class="tag acc">Step ${n}</span><h3 style="margin:10px 0 6px">${h}</h3><p class="mute" style="font-size:14px;margin:0">${t}</p></section>`).join('')}</div>
-  <section class="card" id="brk" style="margin-bottom:16px"></section>
-  <section class="card" id="pyApi"></section>`;
-  brokerCard($('#brk'), bk, () => route());
-  pyCard($('#pyApi'));
-};
+// ---------- brokers & API (now part of Bots & brokers; old #connect links land on that section) ----------
+VIEWS.connect = async (el) => { await VIEWS.bots(el); $('#brokers')?.scrollIntoView(); };
 
-// ---------- plans ----------
 VIEWS.plans = async (el) => {
   const plans = await S.api.plans(), cur = S.user?.plan, preview = S.api.mode === 'preview';
   const feat = (f) => [[f.signalsRealtime ? 'Real-time trading signals and alerts' : 'Trading signals (15-minute delay)', true], [`${f.opportunities >= 99 ? 'All' : f.opportunities} daily opportunities`, true], ['Live dashboard, analysis and news', true], [`Backtests up to ${f.backtestDays} days`, true], ['Options analytics and strategy ideas', f.options], ['Strategy research centre', f.research], [f.api ? 'Python API for signals' : 'Python API access', !!f.api], [`${f.demoBots} demo trading bot${f.demoBots > 1 ? 's' : ''}${f.signalsRealtime ? ', including signal bots' : ''}`, f.demoBots > 0], [f.brokers === 'live' ? `${f.liveBots} bots in your own broker account, real money or paper` : f.brokers ? `${f.liveBots} bots on a broker paper or testnet account` : 'Trading in your own broker account', !!f.brokers]];
