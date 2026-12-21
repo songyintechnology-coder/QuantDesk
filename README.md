@@ -92,27 +92,34 @@ Until Stripe is connected, paid plans show "Payments are not set up yet" (`DEMO_
 
 QuantDesk ships with a Docker setup for a public server: the app plus [Caddy](https://caddyserver.com), which gets and renews a free HTTPS certificate for your domain.
 
-**You need:** a domain name, and a Linux server (VPS) with at least 1 CPU and 1 GB RAM from any provider (for example DigitalOcean, Hetzner, Linode, Vultr, AWS Lightsail). Open ports 80 and 443 in its firewall.
+**You need:** a Linux server (Ubuntu or Debian, a VPS from any provider such as DigitalOcean, Hetzner, Linode, Vultr or AWS Lightsail) with at least 1 CPU and 1 GB RAM, ports 80 and 443 open, and a public IP address. A domain name is optional.
 
-1. **Point the domain at the server.** In your domain's DNS settings, add an `A` record for `@` (and one for `www`) with the server's IP address.
-2. **Install Docker** on the server (Ubuntu): `curl -fsSL https://get.docker.com | sh`
-3. **Copy QuantDesk** to the server (for example unzip `QuantDesk.zip` there), then in the `quantdesk` folder:
-   ```bash
-   cp .env.example .env
-   nano .env        # set DOMAIN, APP_SECRET and the rest (below)
-   docker compose up -d --build
-   ```
-4. Open `https://your-domain.com`. Check the logs with `docker compose logs -f app`.
+**One command.** Log in to the server (`ssh root@your-server-ip`), then:
 
-**Set in `.env` before you open it to the public:**
+```bash
+git clone https://github.com/songyintechnology-coder/quantdesk.git
+cd quantdesk
+sudo ./scripts/install-server.sh --owner your-google-email@gmail.com
+```
+
+It installs Docker if needed, creates `.env` with fresh `APP_SECRET` and `BROKER_KEY`, turns demo billing off, opens ports 80 and 443 if the `ufw` firewall is on, builds and starts QuantDesk with Caddy, and prints the address. With no domain the address is `https://<your-ip-with-dashes>.sslip.io` (for example `https://203-0-113-7.sslip.io`): [sslip.io](https://sslip.io) is a free name that points at your IP, so Caddy can still get a real HTTPS certificate. `--owner` is optional and sets `OWNER_EMAILS`.
+
+**Later, with a domain:** add an `A` record for it (and for `www`) pointing at the server's IP, then run `sudo ./scripts/install-server.sh --domain your-domain.com`. Update the Google redirect URI and Stripe webhook to the new address (run `docker compose exec app node scripts/stripe-setup.mjs` again).
+
+**Updating:** `cd quantdesk && git pull && sudo ./scripts/install-server.sh`. It keeps `.env` and the data.
+
+**By hand instead:** install Docker (`curl -fsSL https://get.docker.com | sh`), `cp .env.example .env`, set `DOMAIN` and the rest (below), then `docker compose up -d --build`. Check the logs with `docker compose logs -f app`.
+
+**What goes in `.env`** (the install script sets the first three):
 - `DOMAIN=your-domain.com` (Compose sets `PUBLIC_URL`, `HOST` and `TRUST_PROXY` from it).
 - `APP_SECRET` and `BROKER_KEY`: long random strings (`openssl rand -hex 32`). Keep them; changing `BROKER_KEY` makes stored broker keys unreadable.
 - **Billing:** with no Stripe keys, anyone can switch to a paid plan for free (demo billing). Connect Stripe (see "Payments with Stripe"), or set `DEMO_BILLING=off` until payments are ready.
 - **Market data:** set `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` for real prices; otherwise the site shows the simulated feed, labelled as such.
 - Google sign-in: add `https://your-domain.com/api/auth/google/callback` as the redirect URI (see "Sign in with Google").
+- **Stripe:** put `STRIPE_SECRET_KEY` in `.env`, run `docker compose up -d`, then `docker compose exec app node scripts/stripe-setup.mjs` and paste the lines it prints into `.env`; `docker compose up -d` again.
 - Keep `LIVE_TRADING=off` until you have run paper accounts for a while.
 
-**Updating:** copy the new files over (keep `.env`), then `docker compose up -d --build`. Accounts, bots and broker connections live in the `qd-data` volume and survive updates and restarts. Back it up: `docker compose cp app:/app/data ./backup-$(date +%F)`.
+**Data and backups:** accounts, bots and broker connections live in the `qd-data` volume and survive updates and restarts. Back it up: `docker compose cp app:/app/data ./backup-$(date +%F)`.
 
 **What the setup does for safety:** HTTPS with automatic certificates and HTTP-to-HTTPS redirects; security headers (content security policy, HSTS, no framing); limits on sign-in attempts (10 per account and 30 per network every 15 minutes), new accounts (5 per network per hour), code tests and live connections; a read-only container that keeps only the needed root permissions, so users' bot code runs as the unprivileged `nobody` user. Docker blocks the sandbox's extra network namespace, so inside Docker the sandbox's network block comes from Python's audit hook (sockets cannot be opened) rather than the operating system.
 
@@ -228,6 +235,7 @@ The same key works on the HTTP API as an `x-api-key` header, a `Bearer` token or
 server/index.js      HTTP API, SSE stream, scheduler, plans
 server/billing.js    Stripe subscriptions: checkout, plan changes, portal, webhooks
 scripts/stripe-setup.mjs  creates Stripe prices, portal and webhook
+scripts/install-server.sh  one-command install on your own server (Docker + HTTPS)
 render.yaml          Render blueprint (go live at <name>.onrender.com)
 server/auth.js       plans, password hashing, tokens
 server/alpaca.js     real market data feed
