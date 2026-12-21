@@ -1,13 +1,13 @@
 {
   "name": "quantdesk",
   "version": "1.0.0",
-  "private": true,
-  "description": "QuantDesk trading and market analysis dashboard with its API server",
+  "description": "Automated stock, crypto and options analysis platform with backtesting, research and trading bots",
   "type": "module",
-  "main": "server/index.js",
-  "engines": { "node": ">=20" },
+  "private": true,
   "scripts": {
     "start": "node server/index.js",
-    "test": "node test/api.test.js"
-  }
+    "dev": "node --watch server/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": { "node": ">=20" }
 }

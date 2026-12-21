@@ -34,6 +34,7 @@ class Remote {
   bots() { return this.req('GET', 'bots'); }
   bot(id) { return this.req('GET', `bots/${id}`); }
   createBot(c) { return this.req('POST', 'bots', c); }
+  testCode(b) { return this.req('POST', 'code/test', b); }
   botAction(id, a) { return this.req('POST', `bots/${id}/${a}`); }
   deleteBot(id) { return this.req('DELETE', `bots/${id}`); }
   brokers() { return this.req('GET', 'brokers'); }
@@ -46,6 +47,7 @@ class Remote {
   async register(email, password) { const r = await this.req('POST', 'auth/register', { email, password }); this.setToken(r.token); return r.user; }
   logout() { this.setToken(null); }
   subscribe(plan) { return this.req('POST', 'subscribe', { plan }); }
+  billingPortal() { return this.req('POST', 'billing/portal', {}); }
 }
 
 const ALL = { signalsRealtime: true, api: true, opportunities: 99, options: true, research: true, demoBots: 20, brokers: null, liveBots: 0, backtestDays: 600 };
@@ -78,7 +80,8 @@ class Local {
   monteCarlo(b) { return this.wrap(() => this.p.monteCarlo(b)); }
   bots() { return this.wrap(() => this.p.botList('me')); }
   bot(id) { return this.wrap(() => this.p.bot(id).detail(this.p.market)); }
-  createBot(c) { return this.wrap(() => { if (c.mode === 'live') throw new Error('Broker accounts need the QuantDesk server.'); const b = this.p.createBot({ ...c, owner: 'me', evalEvery: 3 }); this.p.botAction(b.id, 'start'); return b.summary(this.p.market); }); }
+  testCode() { return Promise.reject(new Error('Your own code runs in a sandbox on the QuantDesk server. Start the server to test it.')); }
+  createBot(c) { return this.wrap(() => { if (c.mode === 'live') throw new Error('Broker accounts need the QuantDesk server.'); if (c.source === 'code') throw new Error('Your own code runs in a sandbox on the QuantDesk server. Start the server to run it.'); const b = this.p.createBot({ ...c, owner: 'me', evalEvery: 3 }); this.p.botAction(b.id, 'start'); return b.summary(this.p.market); }); }
   botAction(id, a) { return this.wrap(() => this.p.botAction(id, a)); }
   deleteBot(id) { return this.wrap(() => this.p.deleteBot(id)); }
   plans() { return Promise.resolve([{ id: 'free', name: 'Starter', price: 0, blurb: 'Live dashboard and analysis to get started', features: { signalsRealtime: false, api: false, opportunities: 3, options: false, research: false, demoBots: 1, brokers: null, liveBots: 0, backtestDays: 250 } }, { id: 'pro', name: 'Pro', price: 49, blurb: 'Real-time signals, research toolkit, demo bots and broker paper trading', features: { signalsRealtime: true, api: true, opportunities: 99, options: true, research: true, demoBots: 5, brokers: 'paper', liveBots: 2, backtestDays: 600 } }, { id: 'elite', name: 'Elite', price: 149, blurb: 'Everything in Pro plus real-money trading in your own broker account', features: { signalsRealtime: true, api: true, opportunities: 99, options: true, research: true, demoBots: 20, brokers: 'live', liveBots: 5, backtestDays: 600 } }]); }

@@ -243,3 +243,17 @@ textarea{resize:vertical;font-size:14px}
 .gbtn:hover{background:#f2f2f2}
 .or{display:flex;align-items:center;gap:10px;color:var(--mute);font-size:13px;margin:4px 0}
 .or::before,.or::after{content:"";flex:1;border-top:1px solid var(--line)}
+.settled,.settled *{animation:none!important}
+.btn.go:disabled{background:var(--line);color:var(--mute);box-shadow:none;cursor:not-allowed}
+
+/* My code (Python) */
+.codebox textarea.code{width:100%;min-height:300px;margin-top:8px;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;tab-size:4;white-space:pre;overflow:auto;resize:vertical}
+pre.code.view{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;max-height:320px;overflow:auto;padding:10px 12px;border-radius:10px;background:var(--panel);white-space:pre;margin:6px 0 0}
+.codehelp{margin-top:10px;font-size:14px}.codehelp summary{cursor:pointer;text-decoration:underline;text-underline-offset:3px}
+.codehelp pre{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:auto;padding:10px 12px;border-radius:10px;background:var(--panel);margin:8px 0 0}
+.codeerr{margin-top:12px;padding:10px 12px;border-radius:10px;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--dn);background:rgba(229,72,77,.08);border:1px solid rgba(229,72,77,.3);overflow-wrap:anywhere}
+#codeSym{width:auto;min-width:120px}
+.srctabs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 16px;padding:4px;border-radius:12px;background:var(--panel2);width:fit-content;max-width:100%}
+.srctabs button{min-height:40px;padding:0 16px;border:0;border-radius:9px;background:transparent;color:var(--ink);font:inherit;font-weight:600;cursor:pointer}
+.srctabs button[aria-selected=true]{background:var(--acc);color:var(--accink)}
+.srctabs button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}

@@ -1,293 +1,419 @@
-// QuantDesk API server. Serves the dashboard and the /api routes that js/api.js calls, using the same
-// engine (js/engine) the browser preview runs. No dependencies: Node 20+ only.
-//
-//   node server/index.js            # http://localhost:8080
-//   PORT=3000 QD_SECRET=... node server/index.js
+// QuantDesk server: market engine + scheduler + REST API + live event stream + subscriptions.
+import './env.js'; // load .env first: other modules read settings when they load
 import http from 'node:http';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { Platform } from '../js/engine/platform.js';
-import { strategyById, defaults } from '../js/engine/strategies.js';
-import { providerById, publicProviders, seal, open, checkAccount } from './brokers.js';
+import { Platform } from '../public/js/engine/platform.js';
+import { strategyById } from '../public/js/engine/strategies.js';
+import { Store } from './store.js';
+import { PLANS, hashPassword, verifyPassword, signToken, readToken } from './auth.js';
+import { alpacaConfigured, startAlpacaFeed } from './alpaca.js';
+import { PROVIDERS, providerList, Vault, makeApi, ConnectedBroker, DetachedBroker, publicConnection, validateNew } from './brokers.js';
+import { PythonSignals } from './python.js';
+import { GoogleAuth, googleConfigured } from './google.js';
+import { Sandbox, MAX_CODE, codeName, barsOf } from './sandbox.js';
+import { Billing } from './billing.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const DATA = path.resolve(process.env.QD_DATA_DIR || path.join(ROOT, 'data'));
-const PORT = +process.env.PORT || 8080;
-const HOST = process.env.HOST || '0.0.0.0';
-const REAL_MONEY = process.env.QD_REAL_MONEY === '1';
-const MAX_ORDER_USD = +process.env.QD_MAX_ORDER_USD || 25000;
-const SIGNAL_DELAY_MS = 15 * 60 * 1000;
-const VERSION = '1.0.0';
+const PUBLIC = path.join(ROOT, 'public');
+const PORT = +process.env.PORT || 3000;
+const TICK_MS = +process.env.TICK_MS || 1500;
+const LIVE_ENABLED = process.env.LIVE_TRADING === 'enabled'; // allows real-money broker accounts; paper/testnet accounts always work
+const MAX_ORDER_USD = +process.env.MAX_ORDER_USD || 5000; // ceiling for any single order a bot sends to a user's broker
+const STRIPE_KEY = process.env.STRIPE_SECRET_KEY, STRIPE_WH = process.env.STRIPE_WEBHOOK_SECRET;
+const STRIPE_PRICES = { pro: process.env.STRIPE_PRICE_PRO, elite: process.env.STRIPE_PRICE_ELITE };
+const SIGNAL_DELAY = 15 * 60e3, HOOK = process.env.SIGNAL_WEBHOOK_URL, HOOK_MIN = +process.env.SIGNAL_WEBHOOK_MIN || 70;
+const PUBLIC_URL = process.env.PUBLIC_URL || `http://localhost:${PORT}`;
+const MAX_STREAMS = +process.env.MAX_STREAMS || 2000; // live dashboard connections in total
 
-fs.mkdirSync(DATA, { recursive: true });
-const SECRET = process.env.QD_SECRET || (() => {
-  const f = path.join(DATA, 'secret');
-  try { return fs.readFileSync(f, 'utf8').trim(); } catch {}
-  const s = crypto.randomBytes(32).toString('hex'); fs.writeFileSync(f, s, { mode: 0o600 }); return s;
-})();
+const store = new Store(path.resolve(ROOT, process.env.DATA_DIR || 'data'));
+const platform = new Platform({ ticksPerDay: +process.env.TICKS_PER_DAY || 240, scanEveryTicks: +process.env.SCAN_EVERY_TICKS || 0 });
 
-// ---------- plans ----------
-export const PLANS = [
-  { id: 'free', name: 'Starter', price: 0, blurb: 'Live dashboard and analysis to get started', features: { signalsRealtime: false, api: false, opportunities: 3, options: false, research: false, demoBots: 1, brokers: null, liveBots: 0, backtestDays: 250 } },
-  { id: 'pro', name: 'Pro', price: 49, blurb: 'Real-time signals, research toolkit, demo bots and broker paper trading', features: { signalsRealtime: true, api: true, opportunities: 99, options: true, research: true, demoBots: 5, brokers: 'paper', liveBots: 2, backtestDays: 600 } },
-  { id: 'elite', name: 'Elite', price: 149, blurb: 'Everything in Pro plus real-money trading in your own broker account', features: { signalsRealtime: true, api: true, opportunities: 99, options: true, research: true, demoBots: 20, brokers: 'live', liveBots: 5, backtestDays: 600 } },
-];
-const planOf = (u) => PLANS.find((p) => p.id === u?.plan) || PLANS[0];
-const featOf = (u) => planOf(u).features;
+// Users' own bot code (Python), run in a locked-down sandbox process. USER_CODE=off turns it off.
+const PY_BIN = process.env.PYTHON_BIN || (process.platform === 'win32' ? 'python' : 'python3');
+const USER_CODE = process.env.USER_CODE !== 'off';
+const sandbox = new Sandbox({ bin: PY_BIN, maxConcurrent: +process.env.USER_CODE_CONCURRENCY || 4 });
+if (USER_CODE) { sandbox.init(); platform.codeRunner = (code, symbols) => sandbox.live(code, symbols); }
 
-// ---------- storage (one JSON file, written atomically) ----------
-const DB_FILE = path.join(DATA, 'db.json');
-let db = { users: {}, keys: [], brokers: [], bots: [] };
-try { db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) }; } catch {}
-let saveTimer = null;
-function saveNow() {
-  clearTimeout(saveTimer); saveTimer = null;
-  db.bots = [...platform.bots.values()].map((b) => b.toJSON());
-  const tmp = DB_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(db), { mode: 0o600 }); fs.renameSync(tmp, DB_FILE);
+// Users' broker connections. Keys are encrypted with BROKER_KEY (or the app secret): keep it stable and private.
+store.data.brokers ||= [];
+const vault = new Vault(process.env.BROKER_KEY || store.secret);
+const connOf = (user, id) => { const c = store.data.brokers.find((x) => x.id === id && x.owner === user.id); if (!c) throw new HttpError(404, 'Broker connection not found'); return c; };
+const apiFor = (c) => makeApi(c.provider, c.env, vault.open(c.enc));
+function brokerFor(cfg) {
+  const c = store.data.brokers.find((x) => x.id === cfg.connectionId && x.owner === cfg.owner);
+  if (!c) return new DetachedBroker(cfg.broker, 'Broker connection was removed. Delete this bot or reconnect.');
+  if (PROVIDERS[c.provider].envs[c.env].real && !LIVE_ENABLED) return new DetachedBroker(cfg.broker, 'Real-money trading is turned off on this server (LIVE_TRADING).');
+  let api; try { api = apiFor(c); } catch { return new DetachedBroker(cfg.broker, 'Stored broker keys cannot be decrypted (BROKER_KEY changed?). Reconnect the broker.'); }
+  return new ConnectedBroker(api, { provider: c.provider, env: c.env, capital: +cfg.capital || 10000, maxOrderUsd: c.maxOrderUsd, typeOf: (s) => platform.market.get(s)?.type, state: cfg.broker });
 }
-const save = () => { if (!saveTimer) saveTimer = setTimeout(saveNow, 500); };
 
-// ---------- engine ----------
-const platform = new Platform({ ticksPerDay: +process.env.QD_TICKS_PER_DAY || 160 });
-for (const b of db.bots) { try { platform.createBot(b); } catch (e) { console.error('Could not restore bot', b.id, e.message); } }
-platform.start(+process.env.QD_TICK_MS || 1500);
-setInterval(save, 30000).unref();
+// Restore bots saved before a restart.
+for (const cfg of store.data.bots) {
+  try {
+    const broker = cfg.mode !== 'live' ? null : cfg.connectionId ? brokerFor(cfg) : new DetachedBroker(cfg.broker, 'This bot used the old server-wide broker. Connect your broker and create a new bot.');
+    const b = platform.createBot(cfg, broker);
+    if (broker?.kind === 'detached' && b.status === 'running') { b.status = 'stopped'; b.note('error', broker.why); }
+  } catch (e) { console.error('restore bot', e.message); }
+}
+const saveBots = () => { store.data.bots = [...platform.bots.values()].map((b) => b.toJSON()); store.save(); };
+setInterval(saveBots, 30000);
 
-// ---------- auth ----------
-const b64u = (s) => Buffer.from(s).toString('base64url');
-const hmac = (s) => crypto.createHmac('sha256', SECRET).update(s).digest('base64url');
+// Python signals: every *.py in SIGNALS_DIR is evaluated on a schedule and fed into the signal engine.
+const py = new PythonSignals(path.resolve(ROOT, process.env.SIGNALS_DIR || 'signals'), { bin: PY_BIN });
+const pyErrors = new Map();
+if (process.env.PYTHON_SIGNALS !== 'off' && py.available()) {
+  py.start(); let busy = false;
+  const run = async () => {
+    if (busy) return; busy = true;
+    try {
+      const r = await py.eval(platform.market);
+      platform.signals.setExternal(r.plugins.filter((x) => !x.error?.startsWith('load failed')), r.values);
+      for (const x of r.plugins) {
+        if (x.error && pyErrors.get(x.id) !== x.error) platform.log('error', `Python signal ${x.id.slice(3)}: ${x.error}`);
+        pyErrors.set(x.id, x.error);
+      }
+    } catch (e) { if (pyErrors.get('*') !== e.message) platform.log('error', `Python signals: ${e.message}`); pyErrors.set('*', e.message); }
+    finally { busy = false; }
+  };
+  setTimeout(run, 500); setInterval(run, TICK_MS * 6);
+}
+
+// Daily scan at a wall-clock time too (default 09:35 server time, i.e. just after a US open in New York).
+const SCAN_AT = process.env.SCAN_AT || '09:35'; let lastScanDay = '';
+setInterval(() => { const d = new Date(), hm = d.toTimeString().slice(0, 5), day = d.toDateString(); if (hm === SCAN_AT && lastScanDay !== day) { lastScanDay = day; platform.scan('daily schedule'); } }, 20000);
+
+// ---------- helpers ----------
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+class HttpError extends Error { constructor(code, msg, extra) { super(msg); this.code = code; this.extra = extra; } }
+const send = (res, code, body, headers = {}) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers }); res.end(JSON.stringify(body)); };
+const readBody = (req, raw = false) => new Promise((ok, bad) => {
+  const parts = []; let n = 0;
+  req.on('data', (c) => { n += c.length; if (n > 1e6) { bad(new HttpError(413, 'Body too large')); req.destroy(); } else parts.push(c); });
+  req.on('end', () => { const d = Buffer.concat(parts).toString('utf8'); if (raw) return ok(d); try { ok(d ? JSON.parse(d) : {}); } catch { bad(new HttpError(400, 'Invalid JSON')); } });
+});
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
-function issueToken(uid) { const body = b64u(JSON.stringify({ u: uid, exp: Date.now() + 30 * 864e5 })); return body + '.' + hmac(body); }
-function readToken(t) {
-  if (typeof t !== 'string') return null;
-  if (t.startsWith('qd_')) { // API key for the Python client
-    const k = db.keys.find((x) => x.hash === sha(t)); if (!k) return null;
-    k.lastUsed = Date.now(); save(); return db.users[k.userId] ? { id: k.userId, ...db.users[k.userId] } : null;
-  }
-  const [body, sig] = t.split('.'); if (!body || !sig) return null;
-  const a = Buffer.from(hmac(body)), b = Buffer.from(sig);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-  try { const { u, exp } = JSON.parse(Buffer.from(body, 'base64url').toString()); return exp > Date.now() && db.users[u] ? { id: u, ...db.users[u] } : null; } catch { return null; }
+// Behind a reverse proxy (Caddy, nginx, a hosting platform) set TRUST_PROXY=1 so limits see each visitor's own address.
+const clientIp = (req) => (process.env.TRUST_PROXY === '1' && String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || '?';
+const windows = new Map();
+function rateLimit(key, max, ms, msg) {
+  const now = Date.now(), t = (windows.get(key) || []).filter((x) => now - x < ms);
+  if (t.length >= max) throw new HttpError(429, msg);
+  t.push(now); windows.set(key, t);
 }
-const hashPw = (pw, salt) => new Promise((ok, bad) => crypto.scrypt(pw, salt, 32, { N: 16384, r: 8, p: 1 }, (e, k) => (e ? bad(e) : ok(k.toString('hex')))));
-const publicUser = (u) => { const p = planOf(u); return { id: u.id, email: u.email, plan: p.id, planName: p.name, features: p.features, createdAt: u.createdAt }; };
-
-const attempts = new Map(); // ip -> [timestamps], for login and sign-up throttling
-function throttle(ip) {
-  const now = Date.now(), a = (attempts.get(ip) || []).filter((t) => now - t < 5 * 60e3); a.push(now); attempts.set(ip, a);
-  if (a.length > 20) throw err(429, 'Too many attempts. Wait a few minutes and try again.');
-}
-
-// ---------- http helpers ----------
-const err = (status, message, extra = {}) => Object.assign(new Error(message), { status, ...extra });
-const need = (u) => { if (!u) throw err(401, 'Sign in first'); return u; };
-const upgrade = (msg) => err(403, msg, { upgrade: true });
-const send = (res, status, obj) => { const s = JSON.stringify(obj); res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(s); };
-function readBody(req) {
-  return new Promise((ok, bad) => {
-    let n = 0; const chunks = [];
-    req.on('data', (c) => { n += c.length; if (n > 100_000) { bad(err(413, 'Request too large')); req.destroy(); } else chunks.push(c); });
-    req.on('end', () => { if (!chunks.length) return ok({}); try { ok(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { bad(err(400, 'Body must be JSON')); } });
-    req.on('error', bad);
-  });
-}
-// Plan limit on history length, and the strategy's default settings for any the request leaves out.
-const clampDays = (b, u) => {
-  const st = strategyById(b.strategy);
-  return { ...b, days: Math.min(+b.days || 500, featOf(u).backtestDays), ...(st ? { params: { ...defaults(st), ...(b.params || {}) } } : {}) };
+setInterval(() => { const now = Date.now(); for (const [k, t] of windows) if (!t.some((x) => now - x < 3600e3)) windows.delete(k); }, 600e3).unref();
+const HTTPS = PUBLIC_URL.startsWith('https:');
+const SECURITY_HEADERS = {
+  'x-content-type-options': 'nosniff', 'referrer-policy': 'same-origin', 'x-frame-options': 'DENY',
+  'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+  'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
+  ...(HTTPS ? { 'strict-transport-security': 'max-age=31536000; includeSubDomains' } : {}),
 };
-const visibleSignal = (s, u) => featOf(u).signalsRealtime || Date.now() - s.t >= SIGNAL_DELAY_MS;
-const ownBot = (id, u) => { const b = platform.bot(id); if (b.owner !== u.id) throw err(404, 'Bot not found'); return b; };
-function connView(c) {
-  const p = providerById(c.provider), env = p?.envs.find((e) => e.id === c.env) || {};
-  return { id: c.id, label: c.label, provider: c.provider, providerName: p?.name || c.provider, env: c.env, envLabel: env.label || c.env, real: !!env.real, keyHint: c.keyHint, maxOrderUsd: c.maxOrderUsd, lastCheck: c.lastCheck || null, createdAt: c.createdAt };
+function userOf(req, url) {
+  const tok = req.headers['x-api-key'] || (req.headers.authorization || '').replace(/^Bearer /, '') || url.searchParams.get('token');
+  if (tok && tok.startsWith('qd_')) { // personal API key (Python client and other integrations)
+    const h = sha(tok);
+    for (const u of store.data.users) { const k = (u.apiKeys || []).find((x) => x.hash === h); if (k) { if (Date.now() - (k.lastUsed || 0) > 60e3) { k.lastUsed = Date.now(); store.save(); } return u; } }
+    return null;
+  }
+  const p = readToken(tok, store.secret); if (!p) return null;
+  return store.data.users.find((u) => u.id === p.uid) || null;
 }
-const ownConn = (id, u) => { const c = db.brokers.find((x) => x.id === id && x.userId === u.id); if (!c) throw err(404, 'Broker connection not found'); return c; };
+const planOf = (u) => PLANS[u?.plan] || PLANS.free;
+const need = (u, feature, label) => { if (!planOf(u).features[feature]) throw new HttpError(402, `${label} needs the Pro plan or higher`, { upgrade: true }); };
+const publicUser = (u) => u && { id: u.id, email: u.email, plan: u.plan, planName: planOf(u).name, features: planOf(u).features, createdAt: u.createdAt, billing: u.billing || null };
+
+// ---------- live stream (Server-Sent Events) ----------
+const clients = new Set();
+function broadcast(ev, data, owner, realtimeOnly = false) {
+  const msg = `event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const c of clients) if ((!owner || c.uid === owner) && (!realtimeOnly || c.realtime)) c.res.write(msg);
+}
+platform.on('*', (ev, data) => {
+  if (ev === 'bot') return broadcast('bot', data, data.owner);
+  if (ev === 'activity') return broadcast('activity', data, data.owner, data.kind === 'signal');
+  if (ev === 'signal') { sendHook(data); return broadcast('signal', data, null, true); }
+  broadcast(ev, data);
+});
+setInterval(() => { for (const c of clients) c.res.write(': ping\n\n'); }, 20000);
+
+// Optional outbound alert for each new signal (Slack, Discord or any JSON webhook).
+function sendHook(sig) {
+  if (!HOOK || sig.confidence < HOOK_MIN) return;
+  const text = `${sig.side === 'long' ? 'BUY' : 'SELL'} ${sig.s} @ ${sig.entry.toPrecision(6)} | stop ${sig.stop.toPrecision(6)} | target ${sig.target.toPrecision(6)} | ${sig.triggerName} | confidence ${sig.confidence}`;
+  fetch(HOOK, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, content: text, signal: sig }) }).catch((e) => console.error('signal webhook:', e.message));
+}
+const delaySignals = (items, user) => (planOf(user).features.signalsRealtime ? items : items.filter((x) => x.t < Date.now() - SIGNAL_DELAY));
+
+// ---------- Stripe ----------
+const billing = new Billing({ key: STRIPE_KEY, webhookSecret: STRIPE_WH, prices: STRIPE_PRICES, portalConfig: process.env.STRIPE_PORTAL_CONFIG, publicUrl: PUBLIC_URL, store, plans: PLANS });
+const DEMO_BILLING = !STRIPE_KEY && !['0', 'off'].includes(process.env.DEMO_BILLING);
 
 // ---------- routes ----------
 const routes = [];
 const route = (method, pattern, fn) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn });
 
-route('GET', 'health', () => ({ ok: true, live: true, realData: false, realMoney: REAL_MONEY, version: VERSION, tickMs: platform.intervalMs }));
-route('GET', 'plans', () => PLANS);
-
-route('POST', 'auth/register', async ({ body, ip }) => {
-  throttle(ip);
+route('GET', '/api/health', () => ({ ok: true, name: 'QuantDesk', pythonSignals: platform.signals.external.triggers.length, live: LIVE_ENABLED, brokers: true, google: googleConfigured(), userCode: USER_CODE && sandbox.problem === null, realData: alpacaConfigured(), stripe: !!STRIPE_KEY, demoBilling: DEMO_BILLING, tickMs: TICK_MS }));
+route('GET', '/api/plans', () => Object.values(PLANS));
+route('POST', '/api/auth/register', async ({ body, req }) => {
+  rateLimit('reg:' + clientIp(req), 5, 3600e3, 'Too many new accounts from this network. Try again later.');
   const email = String(body.email || '').trim().toLowerCase(), pw = String(body.password || '');
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || email.length > 200) throw err(400, 'Enter a valid email');
-  if (pw.length < 8) throw err(400, 'Password must be at least 8 characters');
-  if (pw.length > 200) throw err(400, 'Password is too long');
-  if (Object.values(db.users).some((u) => u.email === email)) throw err(409, 'An account with this email already exists');
-  const id = 'u_' + crypto.randomBytes(8).toString('hex'), salt = crypto.randomBytes(16).toString('hex');
-  db.users[id] = { email, salt, hash: await hashPw(pw, salt), plan: 'free', createdAt: Date.now() }; save();
-  return { token: issueToken(id), user: publicUser({ id, ...db.users[id] }) };
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new HttpError(400, 'Enter a valid email');
+  if (pw.length < 8) throw new HttpError(400, 'Password must be at least 8 characters');
+  if (store.data.users.some((u) => u.email === email)) throw new HttpError(409, 'An account with this email already exists');
+  const { salt, hash } = hashPassword(pw);
+  const u = { id: crypto.randomUUID(), email, salt, hash, plan: 'free', createdAt: Date.now() };
+  store.data.users.push(u); store.save();
+  return { token: signToken({ uid: u.id }, store.secret), user: publicUser(u) };
 });
-route('POST', 'auth/login', async ({ body, ip }) => {
-  throttle(ip);
-  const email = String(body.email || '').trim().toLowerCase(), pw = String(body.password || '');
-  const entry = Object.entries(db.users).find(([, u]) => u.email === email);
-  const h = await hashPw(pw, entry ? entry[1].salt : 'no-such-user');
-  if (!entry || !crypto.timingSafeEqual(Buffer.from(h, 'hex'), Buffer.from(entry[1].hash, 'hex'))) throw err(401, 'Wrong email or password');
-  return { token: issueToken(entry[0]), user: publicUser({ id: entry[0], ...entry[1] }) };
+// Sign in with Google (needs GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET; see README).
+const google = new GoogleAuth(PUBLIC_URL);
+const back = (hash) => ({ redirect: '/#' + hash, cookie: google.clearCookie() });
+route('GET', '/api/auth/google', () => {
+  if (!googleConfigured()) return back('autherror=' + encodeURIComponent('Google sign-in is not set up on this server yet. The owner adds GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET (see README).'));
+  const { url, cookie } = google.start(); return { redirect: url, cookie };
 });
-route('GET', 'me', ({ user }) => ({ user: publicUser(need(user)) }));
-// No payment provider is wired in yet, so a plan change is applied straight away and flagged as a demo.
-route('POST', 'subscribe', ({ user, body }) => {
-  need(user); const p = PLANS.find((x) => x.id === body.plan); if (!p) throw err(400, 'Unknown plan');
-  db.users[user.id].plan = p.id; save(); return { user: publicUser({ ...user, plan: p.id }), demo: true };
+route('GET', '/api/auth/google/callback', async ({ req, url }) => {
+  try {
+    if (!googleConfigured()) throw new Error('Google sign-in is not set up on this server');
+    const g = await google.finish(url, req.headers.cookie);
+    let u = store.data.users.find((x) => x.googleSub === g.sub);
+    if (!u) {
+      u = store.data.users.find((x) => x.email === g.email); // Google verified this email: link it to the existing account
+      if (u) u.googleSub = g.sub;
+      else { u = { id: crypto.randomUUID(), email: g.email, salt: null, hash: null, googleSub: g.sub, plan: 'free', createdAt: Date.now() }; store.data.users.push(u); }
+    }
+    if (g.name && !u.name) u.name = g.name.slice(0, 80);
+    store.save();
+    return back('auth=' + signToken({ uid: u.id }, store.secret));
+  } catch (e) { return back('autherror=' + encodeURIComponent(e.message)); }
+});
+route('POST', '/api/auth/login', async ({ body, req }) => {
+  const email = String(body.email || '').trim().toLowerCase();
+  rateLimit('login:' + clientIp(req), 30, 900e3, 'Too many sign-in attempts. Wait 15 minutes and try again.');
+  rateLimit('login:' + email, 10, 900e3, 'Too many sign-in attempts for this account. Wait 15 minutes and try again.');
+  const u = store.data.users.find((x) => x.email === email);
+  if (u && !u.hash && u.googleSub) throw new HttpError(401, 'This account uses Sign in with Google. Click "Continue with Google".');
+  if (!u || !u.hash || !verifyPassword(String(body.password || ''), u.salt, u.hash)) throw new HttpError(401, 'Wrong email or password');
+  return { token: signToken({ uid: u.id }, store.secret), user: publicUser(u) };
+});
+route('GET', '/api/me', ({ user }) => ({ user: publicUser(user), plan: planOf(user) }));
+route('POST', '/api/subscribe', async ({ user, body, req }) => {
+  if (!user) throw new HttpError(401, 'Sign in first');
+  if (STRIPE_KEY) sessionUser(user, req); // billing changes need a signed-in session, not an API key
+  const plan = PLANS[body.plan]; if (!plan) throw new HttpError(400, 'Unknown plan');
+  if (STRIPE_KEY) { // real billing: Checkout, plan changes and cancellations go through Stripe
+    rateLimit('bill:' + user.id, 10, 600e3, 'Too many billing changes. Try again in a few minutes.');
+    const r = await billing.choose(user, plan.id); store.save();
+    return { ...r, user: publicUser(user) };
+  }
+  if (plan.price === 0) { user.plan = 'free'; store.save(); return { user: publicUser(user) }; }
+  if (!DEMO_BILLING) throw new HttpError(503, 'Payments are not set up yet. Please check back soon.');
+  user.plan = plan.id; store.save(); // demo billing: activate instantly when Stripe is not configured
+  return { user: publicUser(user), demo: true };
+});
+route('POST', '/api/billing/portal', async ({ user, req }) => {
+  sessionUser(user, req);
+  if (!STRIPE_KEY) throw new HttpError(400, 'Billing is not set up on this server');
+  return { url: await billing.portal(user) };
+});
+route('POST', '/api/stripe/webhook', async ({ raw, req }) => {
+  if (!billing.verify(raw, req.headers['stripe-signature'])) throw new HttpError(400, 'Bad signature');
+  return billing.handle(JSON.parse(raw)); // a failure answers 5xx, so Stripe retries the event
 });
 
-route('GET', 'snapshot', ({ user }) => {
-  const s = platform.snapshot(user?.id || '__anon__'), f = featOf(user);
-  s.signals = s.signals.filter((x) => visibleSignal(x, user));
-  s.opps = { ...s.opps, items: s.opps.items.slice(0, f.opportunities) };
+route('GET', '/api/snapshot', ({ user }) => {
+  const s = platform.snapshot(user?.id ?? null), f = planOf(user).features;
+  s.signals = delaySignals(s.signals, user); s.signalsDelayed = !f.signalsRealtime;
+  if (!f.signalsRealtime) s.activity = s.activity.filter((e) => e.kind !== 'signal' || e.t < Date.now() - SIGNAL_DELAY);
+  s.opps = { ...s.opps, items: s.opps.items.filter((o) => f.options || o.kind !== 'option').slice(0, f.opportunities), locked: Math.max(0, s.opps.items.length - f.opportunities) };
   return s;
 });
-route('GET', 'asset/:s', ({ params, query }) => platform.asset(decodeURIComponent(params.s).toUpperCase(), Math.min(2000, +query.get('bars') || 260)));
-route('GET', 'signals', ({ user }) => { const l = platform.signalList(); l.items = l.items.filter((x) => visibleSignal(x, user)); return l; });
-route('GET', 'options/:s', ({ user, params }) => { if (!featOf(user).options) throw upgrade('Option chains are part of the Pro plan.'); return platform.options(decodeURIComponent(params.s).toUpperCase()); });
-route('GET', 'options-unusual', ({ user }) => { if (!featOf(user).options) throw upgrade('Unusual options activity is part of the Pro plan.'); return platform.unusual(); });
-route('POST', 'scan', ({ user }) => { const o = platform.scan('manual'); return { ...o, items: o.items.slice(0, featOf(user).opportunities) }; });
-route('POST', 'backtest', ({ user, body }) => platform.runBacktest(clampDays(body, user)));
-const research = (fn) => ({ user, body }) => { if (!featOf(user).research) throw upgrade('The research centre is part of the Pro plan.'); return fn(clampDays(body, user)); };
-route('POST', 'research/optimize', research((b) => platform.optimize(b)));
-route('POST', 'research/compare', research((b) => platform.compare(b)));
-route('POST', 'research/montecarlo', research((b) => platform.monteCarlo({ ...b, runs: Math.min(5000, +b.runs || 1000) })));
-
-route('GET', 'keys', ({ user }) => db.keys.filter((k) => k.userId === need(user).id).map(({ id, name, prefix, createdAt, lastUsed }) => ({ id, name, prefix, createdAt, lastUsed })));
-route('POST', 'keys', ({ user, body }) => {
-  need(user); if (!featOf(user).api) throw upgrade('API access is part of the Pro plan.');
-  if (db.keys.filter((k) => k.userId === user.id).length >= 10) throw err(400, 'You can have up to 10 keys; revoke one first');
-  const key = 'qd_' + crypto.randomBytes(24).toString('hex');
-  const k = { id: 'k_' + crypto.randomBytes(6).toString('hex'), userId: user.id, name: String(body.name || 'Python client').slice(0, 40), prefix: key.slice(0, 10), hash: sha(key), createdAt: Date.now(), lastUsed: null };
-  db.keys.push(k); save(); return { id: k.id, name: k.name, prefix: k.prefix, key };
+route('GET', '/api/asset/:s', ({ params, url }) => platform.asset(params.s.toUpperCase(), Math.min(600, +url.searchParams.get('bars') || 260)));
+route('GET', '/api/signals', ({ user, url }) => {
+  const q = url.searchParams, r = platform.signalList(300);
+  let items = delaySignals(r.items, user);
+  if (q.get('active') === '1') items = items.filter((x) => x.status === 'active');
+  if (q.get('symbol')) { const set = new Set(q.get('symbol').toUpperCase().split(',')); items = items.filter((x) => set.has(x.s)); }
+  if (q.get('min')) items = items.filter((x) => x.confidence >= +q.get('min'));
+  if (q.get('since')) items = items.filter((x) => x.t > +q.get('since') || (x.closedAt || 0) > +q.get('since'));
+  return { ...r, items: items.slice(0, Math.min(300, +q.get('limit') || 150)), delayed: !planOf(user).features.signalsRealtime };
 });
-route('DELETE', 'keys/:id', ({ user, params }) => { need(user); db.keys = db.keys.filter((k) => !(k.id === params.id && k.userId === user.id)); save(); return { ok: true }; });
+// Personal API keys for the Python client. The key is shown once; only its hash is stored.
+route('GET', '/api/keys', ({ user }) => { if (!user) throw new HttpError(401, 'Sign in first'); return (user.apiKeys || []).map(({ id, name, prefix, createdAt, lastUsed }) => ({ id, name, prefix, createdAt, lastUsed })); });
+route('POST', '/api/keys', ({ user, body }) => {
+  if (!user) throw new HttpError(401, 'Sign in first');
+  if (!planOf(user).features.api) throw new HttpError(402, 'API access needs the Pro plan or higher', { upgrade: true });
+  user.apiKeys ||= []; if (user.apiKeys.length >= 5) throw new HttpError(400, 'You can have at most 5 API keys; revoke one first');
+  const key = 'qd_' + crypto.randomBytes(24).toString('base64url'), k = { id: crypto.randomUUID(), name: String(body.name || 'Python client').slice(0, 40), prefix: key.slice(0, 9), hash: sha(key), createdAt: Date.now(), lastUsed: 0 };
+  user.apiKeys.push(k); store.save();
+  return { id: k.id, name: k.name, prefix: k.prefix, createdAt: k.createdAt, key };
+});
+route('DELETE', '/api/keys/:id', ({ user, params }) => { if (!user) throw new HttpError(401, 'Sign in first'); const n = (user.apiKeys || []).length; user.apiKeys = (user.apiKeys || []).filter((k) => k.id !== params.id); if (user.apiKeys.length === n) throw new HttpError(404, 'Key not found'); store.save(); return { ok: true }; });
+route('GET', '/api/options/:s', ({ user, params }) => { need(user, 'options', 'Options analytics'); return platform.options(params.s.toUpperCase()); });
+route('GET', '/api/options-unusual', ({ user }) => { need(user, 'options', 'Options analytics'); return platform.unusual(); });
+route('POST', '/api/scan', ({ user }) => { need(user, 'research', 'On-demand scans'); return platform.scan('manual'); });
+route('POST', '/api/backtest', ({ user, body }) => platform.runBacktest({ ...body, days: Math.min(+body.days || 250, planOf(user).features.backtestDays) }));
+route('POST', '/api/research/optimize', ({ user, body }) => { need(user, 'research', 'The strategy research centre'); return platform.optimize(body); });
+route('POST', '/api/research/compare', ({ user, body }) => { need(user, 'research', 'The strategy research centre'); return platform.compare(body); });
+route('POST', '/api/research/montecarlo', ({ user, body }) => { need(user, 'research', 'The strategy research centre'); return platform.monteCarlo(body); });
 
-route('GET', 'bots', ({ user }) => (user ? platform.botList(user.id) : []));
-route('GET', 'bots/:id', ({ user, params }) => ownBot(params.id, need(user)).detail(platform.market));
-route('POST', 'bots', ({ user, body }) => {
-  need(user); const f = featOf(user);
-  if (body.mode === 'live') {
-    ownConn(body.connectionId, user);
-    // QuantDesk's prices are simulated, so orders sent to a real broker account would not match its market.
-    throw err(400, 'Bots on broker accounts are turned off on this server because its market data is simulated. Run the bot in demo mode, or connect a real market-data feed first.');
+// ---------- broker connections ----------
+// Only a signed-in session (not a Python API key) can view or change broker connections.
+const sessionUser = (user, req) => {
+  if (!user) throw new HttpError(401, 'Sign in first');
+  const t = req.headers['x-api-key'] || (req.headers.authorization || '').replace(/^Bearer /, '') || '';
+  if (t.startsWith('qd_') || new URL(req.url, 'http://x').searchParams.get('token')) throw new HttpError(403, 'Broker connections and billing can only be managed from the website');
+  return user;
+};
+const tries = new Map(); // simple rate limit on key checks: 10 per user per 10 minutes
+const limit = (u) => { const now = Date.now(), t = (tries.get(u.id) || []).filter((x) => now - x < 600e3); if (t.length >= 10) throw new HttpError(429, 'Too many broker checks. Try again in a few minutes.'); t.push(now); tries.set(u.id, t); };
+const check = async (c, api) => {
+  try { const a = await api.account(); c.lastCheck = { ok: true, t: Date.now(), cash: a.cash, equity: a.equity, currency: a.currency, account: a.id ? '…' + a.id.slice(-4) : '' }; }
+  catch (e) { c.lastCheck = { ok: false, t: Date.now(), error: e.message }; }
+  return c.lastCheck;
+};
+route('GET', '/api/brokers', ({ user, req }) => {
+  sessionUser(user, req); const f = planOf(user).features;
+  return { providers: providerList(), connections: store.data.brokers.filter((c) => c.owner === user.id).map(publicConnection), access: f.brokers || null, realMoney: LIVE_ENABLED, maxOrderUsd: MAX_ORDER_USD };
+});
+route('POST', '/api/brokers', async ({ user, req, body }) => {
+  sessionUser(user, req); const f = planOf(user).features;
+  if (!f.brokers) throw new HttpError(402, 'Connecting a broker needs the Pro plan or higher', { upgrade: true });
+  if (store.data.brokers.filter((c) => c.owner === user.id).length >= 5) throw new HttpError(400, 'You can connect up to 5 broker accounts');
+  let v; try { v = validateNew(body, { realAllowed: LIVE_ENABLED, planAllowsReal: f.brokers === 'live', serverMax: MAX_ORDER_USD }); } catch (e) { throw new HttpError(e.status || 400, e.message, e.upgrade ? { upgrade: true } : undefined); }
+  limit(user);
+  const api = makeApi(v.provider, v.env, v.creds), c = { id: 'brk_' + crypto.randomBytes(6).toString('hex'), owner: user.id, provider: v.provider, env: v.env, label: v.label, keyHint: v.keyHint, maxOrderUsd: v.maxOrderUsd, createdAt: Date.now() };
+  const r = await check(c, api);
+  if (!r.ok) throw new HttpError(400, `Could not connect: ${r.error}`);
+  c.enc = vault.seal(v.creds); store.data.brokers.push(c); store.save();
+  platform.log('info', `Broker connected: ${PROVIDERS[c.provider].name} (${PROVIDERS[c.provider].envs[c.env].label})`, user.id);
+  return publicConnection(c);
+});
+route('POST', '/api/brokers/:id/test', async ({ user, req, params }) => { sessionUser(user, req); const c = connOf(user, params.id); limit(user); let api; try { api = apiFor(c); } catch { throw new HttpError(400, 'Stored keys cannot be decrypted. Remove and reconnect this broker.'); } await check(c, api); store.save(); return publicConnection(c); });
+route('DELETE', '/api/brokers/:id', ({ user, req, params }) => {
+  sessionUser(user, req); const c = connOf(user, params.id);
+  const using = [...platform.bots.values()].filter((b) => b.cfg.connectionId === c.id);
+  if (using.length) throw new HttpError(409, `Delete the bots using this connection first: ${using.map((b) => b.cfg.name).join(', ')}`);
+  store.data.brokers = store.data.brokers.filter((x) => x !== c); store.save(); return { ok: true };
+});
+
+route('GET', '/api/bots', ({ user }) => (user ? platform.botList(user.id) : []));
+route('GET', '/api/bots/:id', ({ user, params }) => { const b = platform.bot(params.id); if (b.owner !== user?.id) throw new HttpError(404, 'Bot not found'); return b.detail(platform.market); });
+route('POST', '/api/bots', ({ user, body, req }) => {
+  if (!user) throw new HttpError(401, 'Sign in to create bots');
+  const f = planOf(user).features, mine = platform.botList(user.id), mode = body.mode === 'live' ? 'live' : 'demo';
+  const source = ['signals', 'idea', 'code'].includes(body.source) ? body.source : 'strategy';
+  let code; // the user's own Python
+  if (source === 'code') {
+    code = checkCode(user, body.code);
+    if (!(body.symbols || []).length) throw new HttpError(400, 'Pick at least one symbol for your code to trade');
   }
-  if (platform.botList(user.id).length >= f.demoBots) throw upgrade(`Your plan allows ${f.demoBots} demo bot${f.demoBots === 1 ? '' : 's'}. Upgrade for more.`);
-  const capital = Math.min(1e7, Math.max(100, +body.capital || 10000));
-  const { id, owner, status, log, trades, curve, meta, taken, since, broker, createdAt, ...cfg } = body; // only settings come from the browser
-  if (cfg.source === 'idea') { // "Run now" on a daily opportunity: one long trade with its own stop and target
-    const s = String(cfg.idea?.s || '').toUpperCase(), stop = +cfg.idea?.stop, target = +cfg.idea?.target;
-    if (!platform.market.get(s) || !(stop > 0) || !(target > stop)) throw err(400, 'That trade idea is not valid any more; run a new scan');
-    Object.assign(cfg, { idea: { s, stop, target }, symbols: [s], maxPositions: 1 });
+  let idea; // "Run now": buy one asset at once, sell at a fixed stop or target
+  if (source === 'idea') {
+    const s = String(body.idea?.s || ''), m = platform.market.get(s), price = m?.candles.at(-1).c, stop = +body.idea?.stop, target = +body.idea?.target;
+    if (!m) throw new HttpError(400, 'Unknown symbol');
+    if (!(stop > 0 && target > stop)) throw new HttpError(400, 'The idea needs a stop below its target');
+    if (!(price > stop && price < target)) throw new HttpError(400, `${s} at ${price.toFixed(2)} is already outside the stop and target`);
+    if (mode === 'live') throw new HttpError(400, 'Run now uses demo money');
+    idea = { s, stop, target }; body.symbols = [s]; body.maxPositions = 1;
   }
-  const b = platform.createBot({ ...cfg, name: String(cfg.name || 'Bot').slice(0, 40), capital, mode: 'demo', owner: user.id, evalEvery: 3 });
-  platform.botAction(b.id, 'start'); save(); return b.summary(platform.market);
+  if (source === 'strategy' && !strategyById(body.strategy)) throw new HttpError(400, 'Unknown strategy');
+  if (source === 'signals' && !f.signalsRealtime) throw new HttpError(402, 'Signal bots need real-time signals (Pro plan or higher)', { upgrade: true });
+  let broker = null, extra = {};
+  if (mode === 'live') {
+    sessionUser(user, req);
+    if (!f.brokers) throw new HttpError(402, 'Broker bots need the Pro plan or higher', { upgrade: true });
+    const c = connOf(user, String(body.connectionId || '')), p = PROVIDERS[c.provider], e = p.envs[c.env];
+    if (mine.filter((b) => b.mode === 'live').length >= f.liveBots) throw new HttpError(402, `Your plan allows ${f.liveBots} broker bot(s)`, { upgrade: true });
+    if (e.real && (f.brokers !== 'live' || !LIVE_ENABLED)) throw new HttpError(403, f.brokers !== 'live' ? 'Real-money bots need the Elite plan' : 'Real-money trading is turned off on this server');
+    const syms = (body.symbols || []).map(String);
+    const wrong = syms.filter((s) => !p.assets.includes(platform.market.get(s)?.type));
+    if (wrong.length) throw new HttpError(400, `${p.name} does not trade ${wrong.join(', ')} here (${p.assets.join(' and ')} only)`);
+    const sim = syms.filter((s) => !platform.market.get(s)?.real);
+    if (e.real && sim.length) throw new HttpError(400, `Real-money bots need real market data, which these symbols do not have yet: ${sim.join(', ')}`);
+    if (e.real && body.confirmLive !== true) throw new HttpError(400, 'Confirm that this bot will place real orders');
+    extra = { connectionId: c.id, brokerLabel: `${p.name} · ${e.real ? 'real money' : e.label.toLowerCase()}`, real: e.real };
+    broker = brokerFor({ connectionId: c.id, owner: user.id, capital: Math.min(1e7, +body.capital || 10000) });
+    if (sim.length) extra.simWarning = `Prices for ${sim.join(', ')} are simulated on this server, so this bot's decisions will not match the broker's real prices.`;
+  } else if (mine.filter((b) => b.mode === 'demo').length >= f.demoBots) throw new HttpError(402, `Your plan allows ${f.demoBots} demo bot(s)`, { upgrade: true });
+  const b = platform.createBot({ name: String(body.name || 'Bot').slice(0, 40), mode, source, minConfidence: Math.max(0, Math.min(99, +body.minConfidence || 65)), triggers: Array.isArray(body.triggers) ? body.triggers.map(String).slice(0, 10) : [], strategy: strategyById(body.strategy) ? body.strategy : 'sma_cross', params: body.params, symbols: body.symbols, capital: Math.min(1e7, +body.capital || 10000), riskPct: Math.min(5, +body.riskPct || 1), maxPositions: Math.min(10, +body.maxPositions || 3), stopAtr: Math.min(10, +body.stopAtr || 2), takeAtr: Math.min(20, +body.takeAtr || 4), owner: user.id, idea, ...(code ? { code, codeName: codeName(code), evalEvery: Math.max(2, Math.min(40, +body.evalEvery || 4)) } : {}), ...extra, simWarning: undefined }, broker);
+  if (extra.simWarning) b.note('info', extra.simWarning);
+  if (body.autostart !== false) platform.botAction(b.id, 'start');
+  saveBots(); return b.summary(platform.market);
 });
-route('POST', 'bots/:id/:action', ({ user, params }) => {
-  ownBot(params.id, need(user)); if (!['start', 'stop'].includes(params.action)) throw err(400, 'Unknown action');
-  const r = platform.botAction(params.id, params.action); save(); return r;
-});
-route('DELETE', 'bots/:id', ({ user, params }) => { ownBot(params.id, need(user)); const r = platform.deleteBot(params.id); save(); return r; });
-
-route('GET', 'brokers', ({ user }) => {
-  need(user);
-  return { access: featOf(user).brokers, realMoney: REAL_MONEY, maxOrderUsd: MAX_ORDER_USD, providers: publicProviders(), connections: db.brokers.filter((c) => c.userId === user.id).map(connView) };
-});
-route('POST', 'brokers', async ({ user, body }) => {
-  need(user); const access = featOf(user).brokers;
-  if (!access) throw upgrade('Broker connections are part of the Pro plan.');
-  const p = providerById(body.provider), env = p?.envs.find((e) => e.id === body.env);
-  if (!env) throw err(400, 'Pick a broker and account type');
-  if (env.real && access !== 'live') throw upgrade('Real-money accounts are part of the Elite plan.');
-  if (env.real && !REAL_MONEY) throw err(400, 'Real-money accounts are turned off on this server.');
-  const creds = {};
-  for (const f of p.fields) {
-    const v = String(body.creds?.[f.id] || '').trim();
-    if (v.length < (f.min ?? 8) || v.length > (f.max ?? 256)) throw err(400, `${f.label} looks wrong`);
-    creds[f.id] = v;
-  }
-  if (db.brokers.filter((c) => c.userId === user.id).length >= 10) throw err(400, 'You can connect up to 10 accounts');
-  const check = await checkAccount(p.id, env.id, creds);
-  if (!check.ok) throw err(400, `${p.name} rejected the connection: ${check.error}`);
-  const c = {
-    id: 'brk_' + crypto.randomBytes(6).toString('hex'), userId: user.id, provider: p.id, env: env.id,
-    label: String(body.label || `${p.name} ${env.label}`).slice(0, 40), maxOrderUsd: Math.min(MAX_ORDER_USD, Math.max(10, +body.maxOrderUsd || 1000)),
-    keyHint: '…' + creds.key.slice(-4), box: seal(creds, SECRET), lastCheck: check, createdAt: Date.now(),
-  };
-  db.brokers.push(c); save(); return connView(c);
-});
-route('POST', 'brokers/:id/test', async ({ user, params }) => {
-  const c = ownConn(params.id, need(user));
-  c.lastCheck = await checkAccount(c.provider, c.env, open(c.box, SECRET)); save(); return connView(c);
-});
-route('DELETE', 'brokers/:id', ({ user, params }) => { ownConn(params.id, need(user)); db.brokers = db.brokers.filter((c) => c.id !== params.id); save(); return { ok: true }; });
-
-// ---------- live stream (server-sent events) ----------
-const clients = new Set();
-function openStream(req, res, user) {
-  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
-  res.write('retry: 3000\n\n');
-  const c = { res, user }; clients.add(c);
-  req.on('close', () => clients.delete(c));
+// Test pasted code on one symbol's history before running it as a bot.
+const codeTries = new Map();
+function checkCode(user, raw) {
+  if (!USER_CODE) throw new HttpError(403, 'Custom bot code is turned off on this server');
+  if (!planOf(user).features.customCode) throw new HttpError(402, 'Your own bot code needs the Pro plan or higher', { upgrade: true });
+  if (sandbox.problem) throw new HttpError(503, sandbox.problem);
+  const code = String(raw ?? '').replace(/\r\n?/g, '\n');
+  if (!code.trim()) throw new HttpError(400, 'Paste your Python code first');
+  if (code.length > MAX_CODE) throw new HttpError(400, `Code is limited to ${MAX_CODE / 1000} KB`);
+  return code;
 }
-function broadcast(ev, data, allow = () => true) {
-  let msg = null;
-  for (const c of clients) if (allow(c.user)) c.res.write(msg ||= `event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
-}
-for (const ev of ['tick', 'news', 'analysis']) platform.on(ev, (d) => broadcast(ev, d));
-platform.on('signal', (s) => broadcast('signal', s, (u) => visibleSignal(s, u)));
-platform.on('signalUpdate', (s) => broadcast('signalUpdate', s, (u) => visibleSignal(s, u)));
-platform.on('activity', (e) => broadcast('activity', e, (u) => !e.owner || e.owner === u?.id));
-platform.on('bot', (b) => broadcast('bot', b, (u) => b.owner === u?.id));
-platform.on('opportunities', (o) => {
-  for (const c of clients) c.res.write(`event: opportunities\ndata: ${JSON.stringify({ ...o, items: o.items.slice(0, featOf(c.user).opportunities) })}\n\n`);
+route('POST', '/api/code/test', async ({ user, body }) => {
+  if (!user) throw new HttpError(401, 'Sign in to test code');
+  const code = checkCode(user, body.code), now = Date.now(), t = (codeTries.get(user.id) || []).filter((x) => now - x < 60e3);
+  if (t.length >= 12) throw new HttpError(429, 'Too many tests in a minute. Wait a moment and try again.');
+  t.push(now); codeTries.set(user.id, t);
+  const m = platform.market.get(String(body.symbol || '')); if (!m) throw new HttpError(400, 'Unknown symbol');
+  const bars = Math.max(150, Math.min(planOf(user).features.backtestDays, +body.bars || 400));
+  const r = await sandbox.test(code, { bars: barsOf(m, bars), info: { symbol: m.s, name: m.n, type: m.type }, type: m.type, riskPct: Math.min(5, +body.riskPct || 1) });
+  return { symbol: m.s, name: codeName(code), ...r };
 });
-setInterval(() => { for (const c of clients) c.res.write(': ping\n\n'); }, 25000).unref();
-
-// ---------- static files ----------
-const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json' };
-function serveStatic(req, res, pathname) {
-  const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
-  const file = path.resolve(ROOT, rel);
-  const allowed = file === path.join(ROOT, 'index.html') || ['css', 'js'].some((d) => file.startsWith(path.join(ROOT, d) + path.sep));
-  if (!allowed) return send(res, 404, { error: 'Not found' });
-  fs.stat(file, (e, st) => {
-    if (e || !st.isFile()) return send(res, 404, { error: 'Not found' });
-    res.writeHead(200, { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream', 'content-length': st.size, 'cache-control': 'no-cache' });
-    if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(file).pipe(res);
-  });
-}
+route('POST', '/api/bots/:id/:action', ({ user, params }) => { const b = platform.bot(params.id); if (b.owner !== user?.id) throw new HttpError(404, 'Bot not found'); if (!['start', 'stop'].includes(params.action)) throw new HttpError(400, 'Unknown action'); const r = platform.botAction(b.id, params.action); saveBots(); return r; });
+route('DELETE', '/api/bots/:id', ({ user, params }) => { const b = platform.bot(params.id); if (b.owner !== user?.id) throw new HttpError(404, 'Bot not found'); const r = platform.deleteBot(b.id); saveBots(); return r; });
 
 // ---------- server ----------
-export const server = http.createServer(async (req, res) => {
-  res.setHeader('x-content-type-options', 'nosniff'); res.setHeader('referrer-policy', 'same-origin'); res.setHeader('x-frame-options', 'SAMEORIGIN');
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
-  const i = url.pathname.indexOf('/api/');
-  if (i < 0) return req.method === 'GET' || req.method === 'HEAD' ? serveStatic(req, res, url.pathname) : send(res, 405, { error: 'Method not allowed' });
-  const p = url.pathname.slice(i + 5);
-  const auth = req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7) : url.searchParams.get('token');
-  const user = auth ? readToken(auth) : null;
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
   try {
-    if (req.method === 'GET' && p === 'stream') return openStream(req, res, user);
-    for (const r of routes) {
-      if (r.method !== req.method) continue;
-      const m = r.re.exec(p); if (!m) continue;
-      const body = req.method === 'POST' ? await readBody(req) : {};
-      const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress;
-      return send(res, 200, await r.fn({ req, user, body, params: m.groups || {}, query: url.searchParams, ip }));
+    if (url.pathname === '/api/stream') {
+      const ip = clientIp(req);
+      if (clients.size >= MAX_STREAMS || [...clients].filter((c) => c.ip === ip).length >= 8) throw new HttpError(429, 'Too many open connections');
+      const user = userOf(req, url);
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+      res.write('retry: 3000\n\n'); const c = { res, ip, uid: user?.id ?? null, realtime: !!planOf(user).features.signalsRealtime }; clients.add(c); req.on('close', () => clients.delete(c)); return;
     }
-    send(res, 404, { error: 'Unknown API route' });
+    if (url.pathname.startsWith('/api/')) {
+      const r = routes.find((x) => x.method === req.method && x.re.test(url.pathname));
+      if (!r) throw new HttpError(404, 'Not found');
+      const isHook = url.pathname === '/api/stripe/webhook';
+      const raw = req.method === 'GET' || req.method === 'DELETE' ? '' : await readBody(req, true);
+      let body = {}; if (raw && !isHook) { try { body = JSON.parse(raw); } catch { throw new HttpError(400, 'Invalid JSON'); } }
+      const user = userOf(req, url), sent = req.headers['x-api-key'] || (req.headers.authorization || '').replace(/^Bearer /, '');
+      if (!user && sent.startsWith('qd_')) throw new HttpError(401, 'Invalid or revoked API key');
+      const out = await r.fn({ req, url, raw, body, user, params: url.pathname.match(r.re).groups || {} });
+      if (out?.redirect) { res.writeHead(302, { location: out.redirect, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', ...(out.cookie ? { 'set-cookie': out.cookie } : {}) }); return res.end(); }
+      return send(res, 200, out);
+    }
+    let file = path.normalize(path.join(PUBLIC, decodeURIComponent(url.pathname)));
+    if (!file.startsWith(PUBLIC + path.sep) && file !== PUBLIC) throw new HttpError(403, 'Forbidden');
+    if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, 'index.html');
+    if (!fs.existsSync(file)) file = path.join(PUBLIC, 'index.html');
+    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-cache' });
+    fs.createReadStream(file).pipe(res);
   } catch (e) {
-    const status = e.status || (/^(Unknown|No |Pick|Bot not found)/.test(e.message) ? 400 : 500);
-    if (status === 500) console.error(e);
-    send(res, status, { error: status === 500 ? 'Server error' : e.message, ...(e.upgrade ? { upgrade: true } : {}) });
+    const code = e.code && Number.isInteger(e.code) ? e.code : /Unknown|not found|No options|Pick/.test(e.message) ? 400 : 500;
+    if (code === 500) console.error(e);
+    send(res, code, { error: e.message, ...(e.extra || {}) });
   }
 });
 
-const shutdown = () => { try { saveNow(); } catch (e) { console.error(e); } process.exit(0); };
+platform.start(TICK_MS);
+if (alpacaConfigured() && process.env.DATA_PROVIDER !== 'sim') startAlpacaFeed(platform);
+const HOST = process.env.HOST || '127.0.0.1'; // this computer only; set HOST=0.0.0.0 on a server that others reach
+server.listen(PORT, HOST, () => {
+  console.log(`QuantDesk running at http://localhost:${PORT}`);
+  if (HOST !== '127.0.0.1' && !HTTPS) console.log('  note: PUBLIC_URL is not https. On the internet, put QuantDesk behind HTTPS (see README "Put it online").');
+  if (STRIPE_KEY && (!STRIPE_WH || !STRIPE_PRICES.pro || !STRIPE_PRICES.elite)) console.log('  note: Stripe is missing STRIPE_WEBHOOK_SECRET or a price id. Run: node scripts/stripe-setup.mjs');
+  if (HOST !== '127.0.0.1' && DEMO_BILLING) console.log('  note: demo billing is on, so anyone can switch to a paid plan for free. Set up Stripe or DEMO_BILLING=off.');
+  console.log(`  market feed: ${alpacaConfigured() ? 'Alpaca (real)' : 'simulated'} · real-money broker trading: ${LIVE_ENABLED ? 'ENABLED' : 'off (paper/testnet only)'} · billing: ${STRIPE_KEY ? 'Stripe' : 'demo'}`);
+});
+const shutdown = () => { py.stop(); saveBots(); store.flush(); process.exit(0); };
 process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
-server.listen(PORT, HOST, () => console.log(`QuantDesk server on http://localhost:${PORT} (data in ${DATA})`));

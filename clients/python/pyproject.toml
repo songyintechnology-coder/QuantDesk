@@ -4,6 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quantdesk"
-version = "1.0.0"
-description = "Python client for the QuantDesk API"
+version = "0.1.0"
+description = "Python client for QuantDesk trading signals: fetch, stream and react to signals in your own code"
+readme = "README.md"
 requires-python = ">=3.8"
+dependencies = []
+
+[tool.setuptools]
+packages = ["quantdesk"]

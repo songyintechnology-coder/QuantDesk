@@ -105,6 +105,8 @@ export class Platform extends Emitter {
   createBot(cfg, broker) {
     const syms = (cfg.symbols || []).filter((s) => this.market.get(s)); if (!syms.length) throw new Error('Pick at least one symbol');
     const b = new Bot({ ...cfg, symbols: syms }, broker || new PaperBroker(+cfg.capital || 10000, cfg.broker));
+    if (b.cfg.source === 'code') b.runner = this.codeRunner || null;
+    b.onAsync = (out) => { for (const e of out) this.log(e.kind === 'error' ? 'error' : 'bot', `${b.cfg.name}: ${e.msg}`, b.owner); this.emit('bot', b.summary(this.market)); };
     this.bots.set(b.id, b); if (!cfg.status) this.log('bot', `Bot "${b.cfg.name}" created (${b.cfg.mode})`, b.owner); return b;
   }
   botList(owner) { return [...this.bots.values()].filter((b) => owner === undefined || b.owner === owner).map((b) => b.summary(this.market)); }

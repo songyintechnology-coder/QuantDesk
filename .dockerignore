@@ -1,0 +1,10 @@
+data
+dist
+.env
+.git
+**/__pycache__
+**/node_modules
+test
+start-*.sh
+start-*.command
+start-*.bat

@@ -1,6 +1,7 @@
 node_modules/
 data/
-*.tmp
-__pycache__/
-*.egg-info/
 .env
+build/
+*.egg-info/
+__pycache__/
+dist/

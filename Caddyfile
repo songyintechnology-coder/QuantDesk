@@ -1,0 +1,11 @@
+# Caddy serves QuantDesk over HTTPS and renews the certificate on its own.
+{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy app:3000 {
+		flush_interval -1
+	}
+}
+
+www.{$DOMAIN} {
+	redir https://{$DOMAIN}{uri} permanent
+}

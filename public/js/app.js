@@ -1,4 +1,5 @@
 import { connect } from './api.js';
+import { CODE_TEMPLATES, CODE_HELP, codeName } from './code-templates.js';
 import { CandleChart, LineChart, spark, gauge, ring, palette } from './charts.js';
 
 // ---------- helpers ----------
@@ -16,6 +17,18 @@ const hhmm = (t) => new Date(t).toLocaleTimeString('en-US', { hour: '2-digit', m
 const ago = (t) => { const s = (Date.now() - t) / 1000; return s < 60 ? 'just now' : s < 3600 ? `${Math.floor(s / 60)}m ago` : s < 86400 ? `${Math.floor(s / 3600)}h ago` : `${Math.floor(s / 86400)}d ago`; };
 const store = { get(k, d) { try { return JSON.parse(localStorage.getItem('qd_' + k)) ?? d; } catch { return d; } }, set(k, v) { try { localStorage.setItem('qd_' + k, JSON.stringify(v)); } catch {} } };
 const tileBg = (p) => { const k = Math.min(1, Math.abs(p) / 0.035); return `color-mix(in srgb, var(${p >= 0 ? '--up' : '--dn'}) ${Math.round(18 + k * 70)}%, #262624)`; };
+// Back from Stripe Checkout: the plan switches when Stripe confirms the payment (a webhook), usually within seconds.
+async function afterCheckout(result) {
+  if (result !== 'success') return setTimeout(() => toast('Checkout cancelled. You have not been charged.'), 300);
+  setTimeout(() => toast('Payment received. Activating your plan…'), 300);
+  const was = S.user.plan;
+  for (let i = 0; i < 15; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const u = await S.api.me().catch(() => null);
+    if (u && u.plan !== was) { S.user = u; renderAccount(); toast(`${u.planName} is active. Thank you!`); if (S.view === 'plans') route(); return; }
+  }
+  toast('Your payment is being confirmed. Your plan will switch shortly; refresh this page in a minute.');
+}
 function toast(msg) { const d = document.createElement('div'); d.textContent = msg; $('#toast').append(d); setTimeout(() => d.remove(), 4200); }
 
 const S = { unseen: 0, api: null, user: null, snap: null, q: {}, a: {}, meta: {}, view: null, hooks: {}, charts: [], forms: store.get('forms', {}), feat: store.get('feat', 'BTC'), lastBt: null };
@@ -43,6 +56,8 @@ async function boot() {
   S.user = await S.api.me();
   if (back?.[1] === 'auth' && S.user) setTimeout(() => toast(`Signed in as ${S.user.email}`), 300);
   if (authErr) setTimeout(() => accountDialog(authErr), 300);
+  const paid = new URLSearchParams(location.search).get('checkout');
+  if (paid) { history.replaceState(null, '', location.pathname + location.hash); if (S.user) afterCheckout(paid); }
   S.snap = await S.api.snapshot();
   index();
   const api = S.api;
@@ -127,6 +142,10 @@ function route() {
   Promise.resolve(VIEWS[v](el, arg)).catch((e) => onError(e, el));
 }
 
+// Live panels: redraw only when the content changed, and play entry animations on the first draw only.
+const setHTML = (el, html) => { if (!el || el._html === html) return; if (el._html !== undefined) el.classList.add('settled'); el._html = html; el.innerHTML = html; };
+const setText = (el, t) => { if (el && el.textContent !== t) el.textContent = t; };
+
 // ---------- dashboard ----------
 VIEWS.dashboard = async (el) => {
   const feats = ['BTC', 'NVDA', 'AAPL', 'ETH', 'TSLA', 'META'];
@@ -159,16 +178,16 @@ VIEWS.dashboard = async (el) => {
     const botPnl = bots.reduce((s, b) => s + b.pnl, 0), botEq = bots.reduce((s, b) => s + b.equity - b.pnl, 0);
     const lead = [...qs].sort((a, b) => b.pct - a.pct)[0], lag = [...qs].sort((a, b) => a.pct - b.pct)[0];
     const mood = adv / qs.length >= 0.6 ? 'Risk-on' : adv / qs.length <= 0.4 ? 'Risk-off' : 'Mixed session';
-    $('#finding').textContent = `${mood}: ${adv} of ${qs.length} assets rising, ${lead.s} leads at ${pct(lead.pct)}`;
-    $('#findSub').textContent = `Weakest is ${lag.s} at ${pct(lag.pct)}. Scores refresh automatically every few seconds; the opportunity scan reruns at each session open.`;
-    $('#kpis').innerHTML = `
+    setText($('#finding'), `${mood}: ${adv} of ${qs.length} assets rising, ${lead.s} leads at ${pct(lead.pct)}`);
+    setText($('#findSub'), `Weakest is ${lag.s} at ${pct(lag.pct)}. This summary updates every 15 seconds; prices and charts stream live.`);
+    setHTML($('#kpis'), `
       <div class="kpi"><small>Market breadth</small><b>${adv}/${qs.length}</b><div class="bar" style="margin-top:8px"><i style="width:${(adv / qs.length) * 100}%;background:var(--up)"></i></div><span class="sub mute">assets advancing</span></div>
       <div class="kpi"><small>Fear and greed</small>${gauge(fg)}<span class="sub mute">${fg >= 70 ? 'Extreme greed' : fg >= 55 ? 'Greed' : fg > 45 ? 'Neutral' : fg > 30 ? 'Fear' : 'Extreme fear'}</span></div>
       <div class="kpi"><small>Average composite score</small><b style="color:${scoreCol(comp)}">${comp}</b><span class="sub mute">technical, fundamental, news, volume</span></div>
       <a class="kpi acc" href="#asset-${top ? esc(top.s) : ''}" style="text-decoration:none"><small>Top opportunity</small><b>${top ? esc(top.s) : '—'}</b><span class="sub">${top ? `${top.kind === 'option' ? esc(top.strategy) : top.side === 'long' ? 'Long' : 'Short'} · confidence ${top.confidence}` : 'Scanning…'}</span></a>
-      <a class="kpi" href="#bots" style="text-decoration:none"><small>Bot P&amp;L (${bots.filter((b) => b.status === 'running').length} running)</small><b class="${ud(botPnl)}">${bots.length ? money(botPnl) : '—'}</b><span class="sub mute">${bots.length ? pct(botEq ? botPnl / botEq : 0) + ' on allocated capital' : 'No bots yet'}</span></a>`;
+      <a class="kpi" href="#bots" style="text-decoration:none"><small>Bot P&amp;L (${bots.filter((b) => b.status === 'running').length} running)</small><b class="${ud(botPnl)}">${bots.length ? money(botPnl) : '—'}</b><span class="sub mute">${bots.length ? pct(botEq ? botPnl / botEq : 0) + ' on allocated capital' : 'No bots yet'}</span></a>`);
   };
-  const opps = () => { $('#dOpps').innerHTML = S.snap.opps.items.slice(0, 7).map((o, i) => `<a class="opp" href="#asset-${esc(o.s)}" style="animation-delay:${i * 60}ms">${ring(o.confidence, 46)}<div><b>${esc(o.s)}</b> <span class="tag ${o.side}">${o.kind === 'option' ? 'Option' : o.side === 'long' ? 'Long' : 'Short'}</span><br><span class="mute" style="font-size:14px">${esc(o.kind === 'option' ? o.strategy : o.reasons[0] || '')}</span></div><span class="num" style="font-size:14px">${o.kind === 'option' ? esc(o.expiry) : fp(o.entry)}</span></a>`).join('') || '<p class="mute">Scanning…</p>'; };
+  const opps = () => { setHTML($('#dOpps'), S.snap.opps.items.slice(0, 7).map((o, i) => `<a class="opp" href="#asset-${esc(o.s)}" style="animation-delay:${i * 60}ms">${ring(o.confidence, 46)}<div><b>${esc(o.s)}</b> <span class="tag ${o.side}">${o.kind === 'option' ? 'Option' : o.side === 'long' ? 'Long' : 'Short'}</span><br><span class="mute" style="font-size:14px">${esc(o.kind === 'option' ? o.strategy : o.reasons[0] || '')}</span></div><span class="num" style="font-size:14px">${o.kind === 'option' ? esc(o.expiry) : fp(o.entry)}</span></a>`).join('') || '<p class="mute">Scanning…</p>'); };
   const heat = () => { $('#heat').innerHTML = S.snap.assets.map((m) => `<a class="tile" href="#asset-${esc(m.s)}" data-s="${esc(m.s)}" style="background:${tileBg(S.q[m.s].pct)}"><b>${esc(m.s)}</b><span>${pct(S.q[m.s].pct)}</span></a>`).join(''); };
   const heatUpd = () => { for (const t of $$('#heat .tile')) { const q = S.q[t.dataset.s]; t.style.background = tileBg(q.pct); t.querySelector('span').textContent = pct(q.pct); } };
   const newsRow = (n) => `<div><i class="${n.sentiment > 0.2 ? 'p' : n.sentiment < -0.2 ? 'n' : ''}"></i><span>${n.url ? `<a href="${esc(n.url)}" target="_blank" rel="noopener">${esc(n.title)}</a>` : esc(n.title)}<small>${esc(n.s)} · ${esc(n.source)} · ${ago(n.t)} · sentiment ${n.sentiment > 0 ? '+' : ''}${(+n.sentiment).toFixed(2)}</small></span></div>`;
@@ -184,18 +203,17 @@ VIEWS.dashboard = async (el) => {
   const actRow = (e) => `<div><time>${hhmm(e.t)}</time><span>${esc(e.msg)}</span></div>`;
   const act = () => { $('#act').innerHTML = S.snap.activity.slice(0, 40).map(actRow).join('') || '<p class="mute">Waiting for events…</p>'; };
   const loadBots = async () => { try { bots = await S.api.bots(); } catch { bots = []; } kpis(); };
-  const dsig = () => { $('#dSig').innerHTML = S.snap.signals.slice(0, 7).map((x, i) => `<a href="#signals" style="animation-delay:${i * 50}ms">${ring(x.confidence, 38)}<span><b>${esc(x.s)}</b> <span class="tag ${x.side}">${sideWord(x)}</span><br><span class="mute">${esc(x.triggerName)} · ${ago(x.t)}</span></span><span class="r"><span class="st ${x.status}">${ST_LABEL[x.status]}</span><br><span class="num ${ud(liveRet(x))}" style="font-size:13px">${pct(liveRet(x))}</span></span></a>`).join('') || `<p class="mute">${S.snap.signalsDelayed ? 'Signals appear here 15 minutes after they fire on the Starter plan.' : 'Waiting for the first signal…'}</p>`; };
+  const dsig = () => { setHTML($('#dSig'), S.snap.signals.slice(0, 7).map((x, i) => `<a href="#signals" style="animation-delay:${i * 50}ms">${ring(x.confidence, 38)}<span><b>${esc(x.s)}</b> <span class="tag ${x.side}">${sideWord(x)}</span><br><span class="mute">${esc(x.triggerName)} · ${ago(x.t)}</span></span><span class="r"><span class="st ${x.status}">${ST_LABEL[x.status]}</span><br><span class="num ${ud(liveRet(x))}" style="font-size:13px">${pct(liveRet(x))}</span></span></a>`).join('') || `<p class="mute">${S.snap.signalsDelayed ? 'Signals appear here 15 minutes after they fire on the Starter plan.' : 'Waiting for the first signal…'}</p>`); };
   kpis(); opps(); heat(); news(); sigs(); act(); dsig(); loadFeat(); loadBots();
   S.hooks.signal = dsig; S.hooks.signalUpdate = dsig;
   let n = 0;
   S.hooks.tick = () => {
     heatUpd(); n++;
     if (feat) { const q = S.q[S.feat], last = feat.candles.at(-1); if (q.t !== last.t) loadFeat(); else { last.c = q.p; last.h = Math.max(last.h, q.p); last.l = Math.min(last.l, q.p); last.v = q.v; chart.draw(); } }
-    if (n % 3 === 0) kpis();
-    if (n % 10 === 0) loadBots();
-    if (n % 2 === 0) dsig();
+    if (n % 10 === 0) loadBots(); // refreshes the summary cards too, about every 15 seconds
+    if (n % 5 === 0) dsig();
   };
-  S.hooks.analysis = () => { sigs(); kpis(); };
+  S.hooks.analysis = () => { if (n % 4 === 0) sigs(); };
   S.hooks.news = (x) => { $('#news').insertAdjacentHTML('afterbegin', newsRow(x)); const k = $('#news').children; if (k.length > 30) k[k.length - 1].remove(); };
   S.hooks.opps = () => { opps(); kpis(); };
   S.hooks.activity = (e) => { $('#act').insertAdjacentHTML('afterbegin', actRow(e)); };
@@ -287,9 +305,10 @@ VIEWS.asset = async (el, sym) => {
     const fr = stock ? [['P/E', f.pe], ['PEG', f.peg], ['EPS growth', pct(f.epsG, 0)], ['Revenue growth', pct(f.revG, 0)], ['Net margin', (f.margin * 100).toFixed(0) + '%'], ['Debt / equity', f.de], ['ROE', (f.roe * 100).toFixed(0) + '%']] : [['Market cap rank', '#' + f.rank], ['Developer activity', (f.dev * 100).toFixed(0) + '/100'], ['Network growth', pct(f.netG, 0)], ['Supply inflation', (f.infl * 100).toFixed(1) + '%'], ['Fund inflow score', (f.inflow * 100).toFixed(0)]];
     $('#aSide').innerHTML = `<h2>Score breakdown</h2><div class="scores">${['technical', 'fundamental', 'sentiment', 'volume'].map((k) => `<div class="score"><span>${{ technical: 'Technical', fundamental: 'Fundamental', sentiment: 'News sentiment', volume: 'Volume' }[k]}</span><div class="bar"><i style="width:${a.scores[k]}%;background:${scoreCol(a.scores[k])}"></i></div><b class="num">${a.scores[k]}</b></div>`).join('')}</div>
       <h2 style="margin-top:22px">${L.dir > 0 ? 'Long' : 'Short'} trade plan</h2><div class="levels"><div><small>Entry</small><b>${fp(L.entry)}</b></div><div><small>Stop (2 ATR)</small><b class="dn">${fp(L.stop)}</b></div><div><small>Target (3.5 ATR)</small><b class="up">${fp(L.target)}</b></div><div><small>Reward / risk</small><b>${L.rr.toFixed(2)}</b></div></div>
-      <div class="row" style="margin-top:14px"><a class="btn sm" href="#backtest" id="toBt">Backtest ${esc(sym)}</a>${d.meta.optionable ? `<a class="btn sm ghost" href="#markets" id="toOpt">Options</a>` : ''}</div>
+      <div class="row" style="margin-top:14px"><a class="btn sm" href="#backtest" id="toBt">Backtest ${esc(sym)}</a>${d.meta.optionable ? `<a class="btn sm ghost" href="#markets" id="toOpt">Options</a>` : ''}<button class="btn sm go" type="button" id="runNow" ${L.dir > 0 ? 'title="Start a demo bot that buys now and sells at the stop or target"' : 'disabled title="Bots buy only; this trade plan is short"'}>${PLAY}Run now</button></div>
       <h2 style="margin-top:22px">${stock ? 'Fundamentals' : 'On-chain and tokenomics'}</h2><table><tbody>${fr.map(([k, v]) => `<tr><td class="mute">${k}</td><td class="r num">${esc(v)}</td></tr>`).join('')}</tbody></table>`;
     const to = $('#toOpt'); if (to) to.onclick = () => { store.set('mfilter', 'options'); store.set('optSym', sym); };
+    $('#runNow').onclick = (e) => runIdea({ s: sym, n: d.meta.n, entry: L.entry, stop: L.stop, target: L.target }, e.currentTarget);
     $('#toBt').onclick = () => { S.forms.bt = { ...(S.forms.bt || {}), symbol: sym }; store.set('forms', S.forms); };
     const N = a.notes, li = (n) => `<li class="${n.v > 0.2 ? 'p' : n.v < -0.2 ? 'n' : ''}">${esc(n.t)}</li>`;
     $('#aNotes').innerHTML = `<h2>Why the score is ${a.scores.composite}</h2><div class="grid g2">${[['Technical', N.technical], ['Volume', N.volume], ['Fundamental', N.fundamental], ['News', N.sentiment]].map(([h, l]) => `<div><h3>${h}</h3><ul class="notes">${l.map(li).join('') || '<li>No strong signal</li>'}</ul></div>`).join('')}</div>`;
@@ -319,19 +338,7 @@ VIEWS.opportunities = (el) => {
     $('#oSub').textContent = `${O.items.length} ideas from the scan at ${hhmm(O.t)} (${O.reason}). Ranked by confidence across technical, fundamental, news and volume factors.`;
     $('#ol').innerHTML = list.map(card).join('') + (O.locked ? `<div class="locked"><h3>${O.locked} more ideas</h3><p>Pro unlocks every opportunity and options strategy.</p><a class="btn" href="#plans">Upgrade</a></div>` : '') || '<p class="mute">No ideas match this filter.</p>';
     $$('[data-bt]', el).forEach((a) => (a.onclick = () => { S.forms.bt = { ...(S.forms.bt || {}), symbol: a.dataset.bt }; store.set('forms', S.forms); }));
-    $$('[data-run]', el).forEach((b) => (b.onclick = async () => {
-      if (b.dataset.bot) { location.hash = '#bots'; return; }
-      const o = S.snap.opps.items.find((x) => x.id === b.dataset.run); if (!o) return;
-      if (S.api.mode === 'server' && !S.user) return accountDialog();
-      const capital = await confirmRun(o); if (!capital) return;
-      const label = b.innerHTML; b.disabled = true; b.textContent = 'Starting…';
-      try {
-        const bot = await S.api.createBot({ name: `${o.s} idea`, mode: 'demo', source: 'idea', idea: { s: o.s, stop: o.stop, target: o.target }, symbols: [o.s], capital, maxPositions: 1, strategy: 'multi_factor' });
-        toast(`${bot.name} is running with ${money(capital)} demo money; it buys ${o.s} now and sells at ${fp(o.stop)} or ${fp(o.target)}`);
-        b.dataset.bot = bot.id; b.classList.add('live'); b.innerHTML = '<i></i>Running · view bot';
-      } catch (err) { onError(err); b.innerHTML = label; }
-      b.disabled = false;
-    }));
+    $$('[data-run]', el).forEach((b) => (b.onclick = () => { const o = S.snap.opps.items.find((x) => x.id === b.dataset.run); if (o) runIdea(o, b); }));
   };
   const next = () => { const left = (S.snap.ticksPerDay - (S.snap.tickN % S.snap.ticksPerDay)) * S.snap.tickMs; $('#nextScan').textContent = `Next automatic scan in ${Math.floor(left / 60000)}m ${Math.floor((left % 60000) / 1000)}s`; };
   draw(); next();
@@ -339,6 +346,22 @@ VIEWS.opportunities = (el) => {
   $('#scanNow').onclick = async () => { try { const o = await S.api.scan(); if (S.api.mode !== 'server') S.snap.opps = o; else S.snap.opps = (await S.api.snapshot()).opps; draw(); toast('Scan complete'); } catch (e) { onError(e); } };
   S.hooks.tick = next; S.hooks.opps = draw;
 };
+
+const PLAY = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z"/></svg>';
+// "Run now": confirm, then start a demo bot that buys the idea at once and sells at its stop or target.
+// o = { s, n, entry, stop, target }; b = the button, which then links to the running bot.
+async function runIdea(o, b) {
+  if (b.dataset.bot) { location.hash = '#bots'; return; }
+  if (S.api.mode === 'server' && !S.user) return accountDialog();
+  const capital = await confirmRun(o); if (!capital) return;
+  const label = b.innerHTML; b.disabled = true; b.textContent = 'Starting…';
+  try {
+    const bot = await S.api.createBot({ name: `${o.s} idea`, mode: 'demo', source: 'idea', idea: { s: o.s, stop: o.stop, target: o.target }, symbols: [o.s], capital, maxPositions: 1, strategy: 'multi_factor' });
+    toast(`${bot.name} is running with ${money(capital)} demo money; it buys ${o.s} now and sells at ${fp(o.stop)} or ${fp(o.target)}`);
+    b.dataset.bot = bot.id; b.classList.add('live'); b.innerHTML = '<i></i>Running · view bot';
+  } catch (err) { onError(err); b.innerHTML = label; }
+  b.disabled = false;
+}
 
 // Confirmation before "Run now": shows the trade the bot will make and lets the capital be changed.
 // Resolves to the capital to use, or null if cancelled.
@@ -431,7 +454,7 @@ VIEWS.signals = (el) => {
   let n = 0;
   S.hooks.tick = () => {
     for (const r of $$('#sgL .sig')) { const x = S.snap.signals.find((s) => s.id === r.dataset.id); if (!x || x.status !== 'active') continue; const v = liveRet(x), c = r.querySelector('[data-ret]'); c.textContent = pct(v); c.className = ud(v); }
-    if (++n % 4 === 0) stats();
+    if (++n % 10 === 0) stats();
   };
 };
 
@@ -641,27 +664,77 @@ function rLib(o) {
 }
 
 // ---------- bots ----------
+// "Code(Python)" in the bot form: templates, a code box where Tab indents, and a test on history.
+function codeBox(form) {
+  const ta = $('#bot-code'), msg = $('#codeMsg'), out = $('#codeOut'), btn = $('#codeTest');
+  let escaped = false;
+  ta.onkeydown = (e) => {
+    if (e.key === 'Escape') { escaped = true; return; } // Esc then Tab leaves the box
+    if (e.key !== 'Tab' || escaped || e.shiftKey) { escaped = false; return; }
+    e.preventDefault(); const a = ta.selectionStart, b = ta.selectionEnd;
+    ta.setRangeText('    ', a, b, 'end'); form.oninput();
+  };
+  $('#codeTpl').onchange = (e) => {
+    const t = CODE_TEMPLATES[+e.target.value]; e.target.value = ''; if (!t) return;
+    if (ta.value.trim() && !CODE_TEMPLATES.some((x) => x.code === ta.value) && !confirm('Replace your code with this template?')) return;
+    ta.value = t.code; if (!$('#bot-name').value || /^Alpha bot$|copy$/.test($('#bot-name').value) || CODE_TEMPLATES.some((x) => codeName(x.code) === $('#bot-name').value)) $('#bot-name').value = codeName(t.code);
+    form.oninput();
+  };
+  const off = S.api.mode !== 'server' ? 'Your code runs in a sandbox on the QuantDesk server. Start the server to test and run it.'
+    : S.api.info?.userCode === false ? 'Custom code is not available on this server (Python missing or turned off).' : '';
+  if (off) { msg.textContent = off; btn.disabled = true; }
+  btn.onclick = async () => {
+    if (!S.user) { msg.textContent = 'Sign in to test your code.'; return accountDialog(); }
+    btn.disabled = true; msg.textContent = 'Running your code bar by bar…'; out.innerHTML = '';
+    try { renderCodeTest(out, await S.api.testCode({ code: ta.value, symbol: $('#codeSym').value, riskPct: +$('#bot-risk').value })); msg.textContent = ''; }
+    catch (err) { msg.textContent = ''; onError(err, out); }
+    finally { btn.disabled = false; }
+  };
+}
+function renderCodeTest(out, r) {
+  const prints = r.prints?.length ? `<h3 style="margin:14px 0 6px">Printed</h3><pre class="code view">${esc(r.prints.slice(0, 60).join('\n'))}</pre>` : '';
+  if (r.error) { out.innerHTML = `<div class="codeerr">${esc(r.error)}</div>${prints}`; return; }
+  const m = r.metrics, beat = m.ret - m.buyHold;
+  const M = [['Return', pct(m.ret), ud(m.ret)], ['Buy and hold', pct(m.buyHold), ud(m.buyHold)], ['Max drawdown', pct(-m.maxDD), 'dn'], ['Trades', m.trades], ['Win rate', (m.winRate * 100).toFixed(0) + '%'], ['Sharpe', m.sharpe.toFixed(2)]];
+  out.innerHTML = `<h3 style="margin:14px 0 8px">${esc(r.symbol)}, last ${m.bars} bars: ${pct(m.ret)} vs buy and hold ${pct(m.buyHold)} <span class="${ud(beat)}">(${beat >= 0 ? 'beat' : 'lagged'} by ${pct(Math.abs(beat)).slice(1)})</span></h3>
+    ${r.errors?.length ? `<div class="codeerr">${r.errors.map(esc).join('<br>')}</div>` : ''}
+    <div class="metrics" style="margin-bottom:12px">${M.map(([k, val, c]) => `<div><small>${k}</small><b class="${c || ''}">${val}</b></div>`).join('')}</div>
+    <div class="chartbox" style="height:160px"><canvas id="codeC"></canvas></div>
+    ${r.trades.length ? `<div class="scroll" style="margin-top:12px"><table class="stack"><thead><tr><th>Entry date</th><th class="r">Entry</th><th>Exit date</th><th class="r">Exit</th><th class="r">Return</th><th class="r">P&amp;L</th><th>Exit reason</th></tr></thead><tbody>${r.trades.slice().reverse().slice(0, 30).map((t) => `<tr><td>${new Date(t.in).toLocaleDateString()}</td><td class="r">${fp(t.entry)}</td><td>${new Date(t.out).toLocaleDateString()}</td><td class="r">${fp(t.exit)}</td><td class="r ${ud(t.ret)}">${pct(t.ret)}</td><td class="r ${ud(t.pnl)}">${money(t.pnl)}</td><td>${esc(t.reason)}</td></tr>`).join('')}</tbody></table></div>` : `<p class="mute">No trades: your code never returned "buy"${r.decisions ? '' : ' (it returned None every time)'}.</p>`}${prints}`;
+  const P = palette();
+  track(new LineChart($('#codeC'))).set({ series: [{ v: r.curve.map((x) => x[1]), color: m.ret >= 0 ? P.up : P.dn, fill: true, label: 'Equity' }], t: r.curve.map((x) => x[0]), tFmt: (x) => new Date(x).toLocaleDateString(), fmt: money, fillBase: 10000 });
+}
 VIEWS.bots = async (el) => {
   let bk = null; if (S.api.mode === 'server' && S.user) { try { bk = await S.api.brokers(); } catch {} }
   const conns = bk?.connections || [], modeSel = F('bot', 'mode', 'demo');
   let st = stratBy(F('bot', 'strategy', 'multi_factor')), bots = [], sel = null;
   const chosen = F('bot', 'symbols', ['NVDA', 'BTC', 'ETH']);
-  el.innerHTML = `<div class="head"><div><h1>Bots &amp; brokers</h1><p>Bots run on the server around the clock, evaluating their strategy on every update with ATR-based position sizing, trailing stops and take-profit targets. Run them on demo money or in your own broker account, and use the same signals from your own code with an API key.</p></div></div>
+  el.innerHTML = `<div class="head"><div><h1>Bots &amp; brokers</h1><p>Bots run on the server around the clock, evaluating their strategy on every update with ATR-based position sizing, trailing stops and take-profit targets. Run them on demo money or in your own broker account, and use the same signals from your own code with an API key.</p></div><button class="btn" type="button" id="toCode">&lt;/&gt; Paste your own code</button></div>
   ${S.api.mode === 'preview' ? '<div class="banner"><b>Preview mode</b> Bots run in this browser tab with demo money. Start the QuantDesk server for always-on bots, accounts and live broker trading.</div>' : !S.user ? '<div class="banner"><b>Sign in</b> to create and run your own bots. <button class="btn sm dark" type="button" id="bSign">Sign in</button></div>' : ''}
   <section class="card row between" style="margin-bottom:16px;gap:12px"><span><b>Trade in your own broker account</b><br><span class="mute" style="font-size:14px">${conns.length ? `${conns.length} broker account${conns.length > 1 ? 's' : ''} connected. Pick one as the bot's account below.` : 'Connect Alpaca, Tiger Brokers or Binance with your API key, then pick it as the bot\'s account.'}</span></span><button class="btn sm" type="button" id="toBrk">${conns.length ? 'Manage brokers' : 'Connect a broker'}</button></section>
-  <section class="card" style="margin-bottom:16px"><h2>New bot</h2><form id="botF" class="form">
+  <section class="card" style="margin-bottom:16px" id="newBot"><h2>New bot</h2>
+    <div class="srctabs" role="tablist" aria-label="What the bot trades on">${[['strategy', 'Strategy rules'], ['signals', 'Trading signals'], ['code', 'Code(Python)']].map(([v, t]) => `<button type="button" role="tab" data-tab="${v}">${v === 'code' ? '&lt;/&gt; ' : ''}${t}</button>`).join('')}</div>
+    <form id="botF" class="form">
     <label>Name<input name="name" id="bot-name" value="${esc(F('bot', 'name', 'Alpha bot'))}" maxlength="40"></label>
     <label>Account<select name="mode" id="bot-mode"><option value="demo">Demo money (simulated)</option>${conns.map((c) => `<option value="${esc(c.id)}" ${modeSel === c.id ? 'selected' : ''}>${esc(c.label)} · ${esc(c.providerName)} ${c.real ? 'REAL MONEY' : esc(c.envLabel.toLowerCase())}</option>`).join('')}</select></label>
-    <label>Trades<select name="source" id="bot-source"><option value="strategy">Strategy rules</option><option value="signals" ${F('bot', 'source', 'strategy') === 'signals' ? 'selected' : ''}>Trading signals</option></select></label>
+    <label>Trades<select name="source" id="bot-source"><option value="strategy">Strategy rules</option><option value="signals" ${F('bot', 'source', 'strategy') === 'signals' ? 'selected' : ''}>Trading signals</option><option value="code" ${F('bot', 'source', 'strategy') === 'code' ? 'selected' : ''}>Code(Python)</option></select></label>
     <label data-src="strategy">Strategy<select name="strategy" id="bot-strategy">${stratOpts(st.id)}</select></label>
     <span id="botP" data-src="strategy" style="display:contents">${paramInputs('bot', st)}</span>
     <label data-src="signals">Minimum confidence<select name="minConfidence" id="bot-minconf">${[50, 60, 65, 70, 75, 80].map((x) => `<option value="${x}" ${+F('bot', 'minConfidence', 65) === x ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
     <div data-src="signals" style="grid-column:1/-1"><span class="mute" style="font-size:14px">Signal triggers to follow (none ticked = all)</span><div class="chips">${(S.snap.triggers || []).map((t) => `<label><input type="checkbox" name="triggers" data-multi="1" value="${t.id}" ${F('bot', 'triggers', []).includes(t.id) ? 'checked' : ''}>${esc(t.name)}</label>`).join('')}</div></div>
+    <div data-src="code" class="codebox" style="grid-column:1/-1">
+      <div class="row between" style="gap:8px"><span class="mute" style="font-size:14px">Paste your Python. Define <code>decide(candles, position, info)</code> and return <code>"buy"</code>, <code>"sell"</code> or <code>None</code>.</span>
+        <select id="codeTpl" aria-label="Start from a template"><option value="">Start from a template</option>${CODE_TEMPLATES.map((t, i) => `<option value="${i}">${esc(t.name)}</option>`).join('')}</select></div>
+      <textarea name="code" id="bot-code" class="code" spellcheck="false" autocapitalize="off" autocomplete="off" rows="16" aria-label="Your Python code">${esc(F('bot', 'code', CODE_TEMPLATES[0].code))}</textarea>
+      <div class="row" style="gap:8px;margin-top:8px"><select id="codeSym" aria-label="Symbol to test on">${S.snap.assets.map((m) => `<option value="${esc(m.s)}" ${m.s === chosen[0] ? 'selected' : ''}>${esc(m.s)}</option>`).join('')}</select><button class="btn sm" type="button" id="codeTest">Test on history</button><span class="mute" id="codeMsg" style="font-size:14px"></span></div>
+      <details class="codehelp"><summary>What your code receives and can use</summary><pre>${esc(CODE_HELP)}</pre></details>
+      <div id="codeOut"></div>
+    </div>
     <label>Capital ($)<input type="number" name="capital" id="bot-capital" value="${F('bot', 'capital', 10000)}" min="100" step="100"></label>
     <label>Risk per trade (%)<input type="number" name="riskPct" id="bot-risk" value="${F('bot', 'riskPct', 1)}" min="0.1" max="5" step="0.1"></label>
     <label>Max positions<input type="number" name="maxPositions" id="bot-maxpos" value="${F('bot', 'maxPositions', 3)}" min="1" max="10"></label>
-    <label data-src="strategy">Stop (ATR)<input type="number" name="stopAtr" id="bot-stop" value="${F('bot', 'stopAtr', 2)}" min="0.5" max="10" step="0.5"></label>
-    <label data-src="strategy">Take profit (ATR)<input type="number" name="takeAtr" id="bot-take" value="${F('bot', 'takeAtr', 4)}" min="0.5" max="20" step="0.5"></label>
+    <label data-src="strategy code">Stop (ATR)<input type="number" name="stopAtr" id="bot-stop" value="${F('bot', 'stopAtr', 2)}" min="0.5" max="10" step="0.5"></label>
+    <label data-src="strategy code">Take profit (ATR)<input type="number" name="takeAtr" id="bot-take" value="${F('bot', 'takeAtr', 4)}" min="0.5" max="20" step="0.5"></label>
     <div style="grid-column:1/-1"><span class="mute" style="font-size:14px">Symbols</span><div class="chips">${S.snap.assets.map((m) => `<label><input type="checkbox" name="symbols" data-multi="1" value="${esc(m.s)}" ${chosen.includes(m.s) ? 'checked' : ''}>${esc(m.s)}</label>`).join('')}</div></div>
     <label class="chk" id="liveBox" style="grid-column:1/-1;display:none"><input type="checkbox" name="confirmLive" id="bot-confirm">I understand this bot will place real orders with my broker account.</label>
     <p class="mute" id="srcNote" style="grid-column:1/-1;margin:0;font-size:14px"></p>
@@ -677,7 +750,7 @@ VIEWS.bots = async (el) => {
   $('#toBrk').onclick = () => $('#brokers').scrollIntoView({ behavior: 'smooth' });
   const sb = $('#bSign'); if (sb) sb.onclick = () => accountDialog();
   const form = $('#botF');
-  const srcVis = () => { const v = $('#bot-source').value; for (const x of $$('[data-src]', form)) x.style.display = x.dataset.src === v ? (x.id === 'botP' ? 'contents' : '') : 'none'; $('#srcNote').textContent = v === 'signals' ? 'Buys new buy signals on the ticked symbols that meet the minimum confidence, using each signal\'s own stop and target. Sells when the stop or target is hit, the signal closes, or a qualifying sell signal fires. Long only.' : ''; };
+  const srcVis = () => { const v = $('#bot-source').value; for (const t of $$('[data-tab]')) t.setAttribute('aria-selected', t.dataset.tab === v); for (const x of $$('[data-src]', form)) x.style.display = x.dataset.src.split(' ').includes(v) ? (x.id === 'botP' ? 'contents' : '') : 'none'; $('#srcNote').textContent = v === 'code' ? 'Your code runs in a sandbox on the server every few seconds for each ticked symbol. The bot sizes each buy by your risk per trade (or the size you return) and sells at the stop or target you return, or else at its ATR stop and take profit. Long only.' : v === 'signals' ? 'Buys new buy signals on the ticked symbols that meet the minimum confidence, using each signal\'s own stop and target. Sells when the stop or target is hit, the signal closes, or a qualifying sell signal fires. Long only.' : ''; };
   const acctVis = () => {
     const c = conns.find((x) => x.id === $('#bot-mode').value);
     $('#liveBox').style.display = c?.real ? 'flex' : 'none';
@@ -687,9 +760,14 @@ VIEWS.bots = async (el) => {
   acctVis();
   $('#bot-strategy').onchange = (e) => { st = stratBy(e.target.value); $('#botP').innerHTML = paramInputs('bot', st); remember('bot', form); };
   srcVis();
+  codeBox(form);
+  const pick = (v) => { $('#bot-source').value = v; remember('bot', form); srcVis(); };
+  for (const t of $$('[data-tab]')) t.onclick = () => pick(t.dataset.tab);
+  $('#toCode').onclick = () => { pick('code'); $('#newBot').scrollIntoView({ behavior: 'smooth' }); setTimeout(() => $('#bot-code').focus({ preventScroll: true }), 400); };
   form.onsubmit = async (e) => {
     e.preventDefault(); remember('bot', form); const v = formVals(form);
     if (!v.symbols?.length) return toast('Pick at least one symbol');
+    if (v.source !== 'code') delete v.code; else if (!v.code.trim()) return toast('Paste your Python code first');
     const acct = v.mode === 'demo' ? { mode: 'demo' } : { mode: 'live', connectionId: v.mode };
     try { const b = await S.api.createBot({ ...v, ...acct, minConfidence: +v.minConfidence, strategy: st.id, params: paramsOf(v, st), confirmLive: !!v.confirmLive }); toast(`${b.name} is running`); await load(); } catch (err) { onError(err); }
   };
@@ -715,9 +793,12 @@ VIEWS.bots = async (el) => {
       <div class="chartbox md"><canvas id="bdC"></canvas></div>
       <div class="grid g2" style="margin-top:16px"><div><h3>Open positions</h3><div class="scroll"><table><thead><tr><th>Symbol</th><th class="r">Qty</th><th class="r">Avg</th><th class="r">Last</th><th class="r">P&amp;L</th><th class="r">Stop</th><th class="r">Target</th></tr></thead><tbody>${d.positions.map((p) => `<tr><td><b>${esc(p.s)}</b></td><td class="r">${+p.qty.toFixed(4)}</td><td class="r">${fp(p.avg)}</td><td class="r">${fp(p.price)}</td><td class="r ${ud(p.upl)}">${money(p.upl)}</td><td class="r">${fp(p.stop)}</td><td class="r">${fp(p.take)}</td></tr>`).join('') || '<tr><td colspan="7" class="mute">Flat</td></tr>'}</tbody></table></div>
       <h3 style="margin-top:16px">Closed trades</h3><div class="scroll"><table><thead><tr><th>Time</th><th>Symbol</th><th class="r">Entry</th><th class="r">Exit</th><th class="r">Return</th><th>Reason</th></tr></thead><tbody>${d.tradeList.slice(0, 30).map((t) => `<tr><td>${hhmm(t.t)}</td><td>${esc(t.s)}</td><td class="r">${fp(t.entry)}</td><td class="r">${fp(t.exit)}</td><td class="r ${ud(t.ret)}">${pct(t.ret)}</td><td>${esc(t.reason)}</td></tr>`).join('') || '<tr><td colspan="6" class="mute">None yet</td></tr>'}</tbody></table></div></div>
-      <div><h3>Event log</h3><div class="act" style="max-height:520px">${d.log.map((e) => `<div><time>${hhmm(e.t)}</time><span class="${e.kind === 'error' ? 'dn' : e.kind === 'buy' ? 'up' : ''}">${esc(e.msg)}</span></div>`).join('')}</div></div></div></section>`;
+
+      <div><h3>Event log</h3><div class="act" style="max-height:520px">${d.log.map((e) => `<div><time>${hhmm(e.t)}</time><span class="${e.kind === 'error' ? 'dn' : e.kind === 'buy' ? 'up' : ''}">${esc(e.msg)}</span></div>`).join('')}</div></div></div>
+      ${d.code ? `<div class="row between" style="margin-top:16px"><h3 style="margin:0">Code</h3><button class="btn sm ghost" type="button" id="bdCode">Copy to New bot</button></div><pre class="code view">${esc(d.code)}</pre>` : ''}</section>`;
     track(new LineChart($('#bdC'))).set({ series: [{ v: d.curve.map((x) => x.v), color: d.pnl >= 0 ? P.up : P.dn, fill: true, label: 'Equity' }], t: d.curve.map((x) => x.t), tFmt: hhmm, fmt: money, fillBase: d.equity - d.pnl });
     $('#bdX').onclick = () => { sel = null; $('#bd').innerHTML = ''; };
+    const cp = $('#bdCode'); if (cp) cp.onclick = () => { $('#bot-source').value = 'code'; $('#bot-code').value = d.code; $('#bot-name').value = `${d.name} copy`.slice(0, 40); remember('bot', form); srcVis(); $('#botF').scrollIntoView({ behavior: 'smooth' }); };
   };
   $('#bl').onclick = async (e) => {
     const b = e.target.closest('[data-act]'); if (!b) return; const id = b.closest('.bc').dataset.id, act = b.dataset.act;
@@ -745,16 +826,35 @@ VIEWS.bots = async (el) => {
 VIEWS.connect = async (el) => { await VIEWS.bots(el); $('#brokers')?.scrollIntoView(); };
 
 VIEWS.plans = async (el) => {
-  const plans = await S.api.plans(), cur = S.user?.plan, preview = S.api.mode === 'preview';
-  const feat = (f) => [[f.signalsRealtime ? 'Real-time trading signals and alerts' : 'Trading signals (15-minute delay)', true], [`${f.opportunities >= 99 ? 'All' : f.opportunities} daily opportunities`, true], ['Live dashboard, analysis and news', true], [`Backtests up to ${f.backtestDays} days`, true], ['Options analytics and strategy ideas', f.options], ['Strategy research centre', f.research], [f.api ? 'Python API for signals' : 'Python API access', !!f.api], [`${f.demoBots} demo trading bot${f.demoBots > 1 ? 's' : ''}${f.signalsRealtime ? ', including signal bots' : ''}`, f.demoBots > 0], [f.brokers === 'live' ? `${f.liveBots} bots in your own broker account, real money or paper` : f.brokers ? `${f.liveBots} bots on a broker paper or testnet account` : 'Trading in your own broker account', !!f.brokers]];
+  const plans = await S.api.plans(), cur = S.user?.plan, preview = S.api.mode === 'preview', bill = S.user?.billing?.provider === 'stripe' ? S.user.billing : null;
+  const live = bill && ['active', 'trialing', 'past_due'].includes(bill.status), date = (t) => new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
+  const label = (p) => cur === p.id ? (live && bill.cancelAtPeriodEnd && p.price ? `Resume ${esc(p.name)}` : 'Your plan') : !p.price ? (live ? (bill.cancelAtPeriodEnd ? 'Starts when your plan ends' : 'Downgrade to Starter') : 'Start free') : live ? `Switch to ${esc(p.name)}` : `Choose ${esc(p.name)}`;
+  const off = (p) => (cur === p.id && !(live && bill.cancelAtPeriodEnd && p.price)) || (!p.price && live && bill.cancelAtPeriodEnd);
+  const status = !bill ? '' : bill.status === 'past_due' ? `<span class="dn"><b>Payment failed.</b> Update your card to keep ${esc(S.user.planName)}; Stripe will retry the charge.</span>`
+    : !live ? 'Your subscription has ended.' : bill.cancelAtPeriodEnd ? `${esc(S.user.planName)} is cancelled and stays active until <b>${date(bill.periodEnd)}</b>, then you move to Starter.`
+    : `${esc(S.user.planName)} renews on <b>${date(bill.periodEnd)}</b>.`;
+  const feat = (f) => [[f.signalsRealtime ? 'Real-time trading signals and alerts' : 'Trading signals (15-minute delay)', true], [`${f.opportunities >= 99 ? 'All' : f.opportunities} daily opportunities`, true], ['Live dashboard, analysis and news', true], [`Backtests up to ${f.backtestDays} days`, true], ['Options analytics and strategy ideas', f.options], ['Strategy research centre', f.research], ['Your own Python bot code, sandboxed', !!f.customCode], [f.api ? 'Python API for signals' : 'Python API access', !!f.api], [`${f.demoBots} demo trading bot${f.demoBots > 1 ? 's' : ''}${f.signalsRealtime ? ', including signal bots' : ''}`, f.demoBots > 0], [f.brokers === 'live' ? `${f.liveBots} bots in your own broker account, real money or paper` : f.brokers ? `${f.liveBots} bots on a broker paper or testnet account` : 'Trading in your own broker account', !!f.brokers]];
   el.innerHTML = `<div class="head"><div><h1>Plans</h1><p>Subscriptions unlock deeper research and automation. Cancel any time.</p></div></div>
     ${preview ? '<div class="banner"><b>Preview mode</b> Every feature is unlocked in this browser preview. Choosing a plan here switches your preview account with no payment; real billing runs on the QuantDesk server through Stripe.</div>' : ''}
-    <div class="plans">${plans.map((p, i) => `<article class="pc ${i === 1 ? 'feat' : ''}"><div class="row between"><h2 style="margin:0">${esc(p.name)}</h2>${cur === p.id ? '<span class="tag acc">Current plan</span>' : i === 1 ? '<span class="tag acc">Most popular</span>' : ''}</div><div><span class="price">$${p.price}</span><span class="mute"> / month</span></div><p class="mute">${esc(p.blurb)}</p><ul>${feat(p.features).map(([t, ok]) => `<li class="${ok ? '' : 'x'}">${esc(t)}</li>`).join('')}</ul><button class="btn ${i === 1 ? '' : 'ghost'}" type="button" data-plan="${p.id}" ${cur === p.id ? 'disabled' : ''} style="${i === 1 ? '' : ''}">${cur === p.id ? 'Your plan' : p.price ? `Choose ${esc(p.name)}` : 'Start free'}</button></article>`).join('')}</div>
+    ${bill ? `<section class="card row between" style="margin-bottom:16px;gap:12px" id="subBox"><span><b>Your subscription</b><br><span class="mute" style="font-size:15px">${status}</span></span><button class="btn sm ${bill.status === 'past_due' ? '' : 'ghost'}" type="button" id="manageBill">${bill.status === 'past_due' ? 'Update card' : 'Manage billing'}</button></section>` : ''}
+    <div class="plans">${plans.map((p, i) => `<article class="pc ${i === 1 ? 'feat' : ''}"><div class="row between"><h2 style="margin:0">${esc(p.name)}</h2>${cur === p.id ? '<span class="tag acc">Current plan</span>' : i === 1 ? '<span class="tag acc">Most popular</span>' : ''}</div><div><span class="price">$${p.price}</span><span class="mute"> / month</span></div><p class="mute">${esc(p.blurb)}</p><ul>${feat(p.features).map(([t, ok]) => `<li class="${ok ? '' : 'x'}">${esc(t)}</li>`).join('')}</ul><button class="btn ${i === 1 ? '' : 'ghost'}" type="button" data-plan="${p.id}" ${off(p) ? 'disabled' : ''}>${label(p)}</button></article>`).join('')}</div>
     <section class="card" style="margin-top:16px"><h2>What runs automatically</h2><div class="grid g4">${[['Market feed', 'Prices stream every 1.5 seconds and the dashboard updates live.'], ['Scoring and signals', 'Every asset is re-scored every few updates, and new trading signals fire the moment they are confirmed.'], ['Opportunity scan', 'A full scan runs at each session open and on a daily schedule.'], ['Bots', 'Running bots evaluate signals, size positions and manage stops continuously.']].map(([h, t]) => `<div><h3>${h}</h3><p class="mute" style="font-size:15px">${t}</p></div>`).join('')}</div></section>`;
   $$('[data-plan]', el).forEach((b) => (b.onclick = async () => {
     if (!S.user) return accountDialog();
-    try { const r = await S.api.subscribe(b.dataset.plan); if (r.checkoutUrl) { location.href = r.checkoutUrl; return; } S.user = r.user; renderAccount(); toast(r.demo ? `${S.user.planName} activated (demo billing)` : 'Plan updated'); route(); } catch (e) { onError(e); }
+    const p = plans.find((x) => x.id === b.dataset.plan);
+    if (live && !p.price && !confirm(`Cancel ${S.user.planName}? You keep it until ${date(bill.periodEnd)}, then move to Starter. You will not be charged again.`)) return;
+    if (live && p.price && cur !== p.id && !confirm(`Switch to ${p.name} ($${p.price}/month)? ${p.price > (plans.find((x) => x.id === cur)?.price || 0) ? 'The difference for the rest of this period is charged now.' : 'The unused part of this period is credited to your next invoice.'}`)) return;
+    b.disabled = true;
+    try {
+      const r = await S.api.subscribe(p.id);
+      if (r.checkoutUrl || r.portalUrl) { location.href = r.checkoutUrl || r.portalUrl; return; }
+      S.user = r.user; renderAccount();
+      toast(r.demo ? `${S.user.planName} activated (demo billing)` : r.changed === 'cancel' ? `Cancelled. ${S.user.planName} stays active until ${date(S.user.billing.periodEnd)}.` : r.changed === 'resume' ? `${S.user.planName} will keep renewing.` : `You are now on ${S.user.planName}.`);
+      route();
+    } catch (e) { b.disabled = false; onError(e); }
   }));
+  const mb = $('#manageBill', el);
+  if (mb) mb.onclick = async () => { mb.disabled = true; try { location.href = (await S.api.billingPortal()).url; } catch (e) { mb.disabled = false; onError(e); } };
 };
 
 // keep form state across live reloads of the page
