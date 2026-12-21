@@ -1,0 +1,49 @@
+# Render Blueprint: one click sets up QuantDesk on https://<name>.onrender.com
+# Render dashboard -> New -> Blueprint -> pick this repository. See README "Go live on Render".
+services:
+  - type: web
+    name: quantdesk
+    runtime: docker
+    plan: starter            # a persistent disk needs a paid plan; on "free" every deploy wipes accounts and bots
+    region: oregon
+    branch: main
+    autoDeploy: true
+    healthCheckPath: /api/health
+    disk:
+      name: quantdesk-data
+      mountPath: /app/data   # accounts, bots, encrypted broker keys
+      sizeGB: 1
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: TRUST_PROXY
+        value: "1"
+      - key: DEMO_BILLING
+        value: "off"         # nobody gets a paid plan for free; turn on Stripe below
+      - key: LIVE_TRADING
+        value: "off"         # "enabled" allows real-money broker accounts
+      - key: APP_SECRET
+        generateValue: true
+      - key: BROKER_KEY
+        generateValue: true  # never change it: stored broker keys would become unreadable
+      # Filled in on the Render dashboard (never commit these):
+      - key: OWNER_EMAILS    # your Google email: full access without paying
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: STRIPE_PRICE_PRO
+        sync: false
+      - key: STRIPE_PRICE_ELITE
+        sync: false
+      - key: STRIPE_PORTAL_CONFIG
+        sync: false
+      - key: ALPACA_KEY_ID
+        sync: false
+      - key: ALPACA_SECRET_KEY
+        sync: false

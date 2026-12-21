@@ -25,7 +25,7 @@ const MAX_ORDER_USD = +process.env.MAX_ORDER_USD || 5000; // ceiling for any sin
 const STRIPE_KEY = process.env.STRIPE_SECRET_KEY, STRIPE_WH = process.env.STRIPE_WEBHOOK_SECRET;
 const STRIPE_PRICES = { pro: process.env.STRIPE_PRICE_PRO, elite: process.env.STRIPE_PRICE_ELITE };
 const SIGNAL_DELAY = 15 * 60e3, HOOK = process.env.SIGNAL_WEBHOOK_URL, HOOK_MIN = +process.env.SIGNAL_WEBHOOK_MIN || 70;
-const PUBLIC_URL = process.env.PUBLIC_URL || `http://localhost:${PORT}`;
+const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`).replace(/\/$/, ""); // Render sets RENDER_EXTERNAL_URL
 const MAX_STREAMS = +process.env.MAX_STREAMS || 2000; // live dashboard connections in total
 
 const store = new Store(path.resolve(ROOT, process.env.DATA_DIR || 'data'));
@@ -119,11 +119,16 @@ function userOf(req, url) {
     return null;
   }
   const p = readToken(tok, store.secret); if (!p) return null;
-  return store.data.users.find((u) => u.id === p.uid) || null;
+  const u = store.data.users.find((x) => x.id === p.uid);
+  return u && (p.tv || 0) === (u.tv || 0) ? u : null; // tv: bumped to sign out every earlier session
 }
-const planOf = (u) => PLANS[u?.plan] || PLANS.free;
+// OWNER_EMAILS: the site owner's accounts get every feature without paying (comma-separated). Only accounts that signed in
+// with Google count, because Google has verified the address; anyone could register a password account with any email.
+const OWNERS = new Set(String(process.env.OWNER_EMAILS || "").toLowerCase().split(",").map((s) => s.trim()).filter(Boolean));
+const isOwner = (u) => !!(u && u.googleSub && OWNERS.has(u.email));
+const planOf = (u) => (isOwner(u) ? PLANS.elite : PLANS[u?.plan] || PLANS.free);
 const need = (u, feature, label) => { if (!planOf(u).features[feature]) throw new HttpError(402, `${label} needs the Pro plan or higher`, { upgrade: true }); };
-const publicUser = (u) => u && { id: u.id, email: u.email, plan: u.plan, planName: planOf(u).name, features: planOf(u).features, createdAt: u.createdAt, billing: u.billing || null };
+const publicUser = (u) => u && { id: u.id, email: u.email, plan: isOwner(u) ? "elite" : u.plan, owner: isOwner(u), planName: planOf(u).name, features: planOf(u).features, createdAt: u.createdAt, billing: u.billing || null };
 
 // ---------- live stream (Server-Sent Events) ----------
 const clients = new Set();
@@ -166,7 +171,7 @@ route('POST', '/api/auth/register', async ({ body, req }) => {
   const { salt, hash } = hashPassword(pw);
   const u = { id: crypto.randomUUID(), email, salt, hash, plan: 'free', createdAt: Date.now() };
   store.data.users.push(u); store.save();
-  return { token: signToken({ uid: u.id }, store.secret), user: publicUser(u) };
+  return { token: signToken({ uid: u.id, tv: u.tv || 0 }, store.secret), user: publicUser(u) };
 });
 // Sign in with Google (needs GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET; see README).
 const google = new GoogleAuth(PUBLIC_URL);
@@ -182,12 +187,17 @@ route('GET', '/api/auth/google/callback', async ({ req, url }) => {
     let u = store.data.users.find((x) => x.googleSub === g.sub);
     if (!u) {
       u = store.data.users.find((x) => x.email === g.email); // Google verified this email: link it to the existing account
-      if (u) u.googleSub = g.sub;
+      if (u) {
+        u.googleSub = g.sub;
+        // Nobody verified a password account's email, so whoever registered it may not own the address. Google has
+        // verified it: the Google user takes the account over, and the old password, sessions and API keys stop working.
+        if (u.hash) { u.salt = u.hash = null; u.apiKeys = []; u.tv = (u.tv || 0) + 1; }
+      }
       else { u = { id: crypto.randomUUID(), email: g.email, salt: null, hash: null, googleSub: g.sub, plan: 'free', createdAt: Date.now() }; store.data.users.push(u); }
     }
     if (g.name && !u.name) u.name = g.name.slice(0, 80);
     store.save();
-    return back('auth=' + signToken({ uid: u.id }, store.secret));
+    return back('auth=' + signToken({ uid: u.id, tv: u.tv || 0 }, store.secret));
   } catch (e) { return back('autherror=' + encodeURIComponent(e.message)); }
 });
 route('POST', '/api/auth/login', async ({ body, req }) => {
@@ -197,7 +207,7 @@ route('POST', '/api/auth/login', async ({ body, req }) => {
   const u = store.data.users.find((x) => x.email === email);
   if (u && !u.hash && u.googleSub) throw new HttpError(401, 'This account uses Sign in with Google. Click "Continue with Google".');
   if (!u || !u.hash || !verifyPassword(String(body.password || ''), u.salt, u.hash)) throw new HttpError(401, 'Wrong email or password');
-  return { token: signToken({ uid: u.id }, store.secret), user: publicUser(u) };
+  return { token: signToken({ uid: u.id, tv: u.tv || 0 }, store.secret), user: publicUser(u) };
 });
 route('GET', '/api/me', ({ user }) => ({ user: publicUser(user), plan: planOf(user) }));
 route('POST', '/api/subscribe', async ({ user, body, req }) => {

@@ -71,6 +71,23 @@ On your own computer, without a public https address, Stripe cannot reach the we
 
 In the Stripe dashboard, also consider: Settings > Tax (Stripe Tax collects sales tax/VAT), Settings > Billing > Subscriptions (retry schedule and failed-payment emails), and your business details and logo (Settings > Branding).
 
+## Go live on Render (no server or domain needed)
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/songyintechnology-coder/QuantDesk)
+
+Render builds the Dockerfile, serves the site over HTTPS at `https://<name>.onrender.com`, and redeploys every time `main` changes. `render.yaml` in this repository sets everything up.
+
+1. Sign in at [render.com](https://render.com) with GitHub and allow it to read the QuantDesk repository.
+2. **New → Blueprint**, pick the repository, then **Apply**. It creates the `quantdesk` web service (Starter plan, about $7 a month) with a 1 GB disk for accounts and bots. `APP_SECRET` and `BROKER_KEY` are generated for you; keep them.
+3. When it asks for the variables marked `sync: false`, fill in what you have now and leave the rest empty (you can add them later under the service's **Environment** tab; saving redeploys):
+   - `OWNER_EMAILS`: your Google email. After you **sign in with Google**, that account has every feature without paying. (An account made with only a password never gets this.)
+   - `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`: see "Sign in with Google"; the redirect URI is `https://<name>.onrender.com/api/auth/google/callback`.
+   - `ALPACA_KEY_ID` / `ALPACA_SECRET_KEY`: real market prices (otherwise the simulated feed, labelled as such).
+4. **Stripe**: add `STRIPE_SECRET_KEY` in the Environment tab, then open the service's **Shell** tab and run `node scripts/stripe-setup.mjs`. It creates the products, prices, billing portal and webhook for your onrender.com address and prints the other `STRIPE_*` lines: add them in the Environment tab.
+5. Open the site and check `https://<name>.onrender.com/api/health`.
+
+Until Stripe is connected, paid plans show "Payments are not set up yet" (`DEMO_BILLING` is off). Users' bot code runs in the sandbox as the `nobody` user. Keep one instance: data lives in one file on the disk. Render backs up the disk daily; you can also download `/app/data` from the Shell.
+
 ## Put it online (public website)
 
 QuantDesk ships with a Docker setup for a public server: the app plus [Caddy](https://caddyserver.com), which gets and renews a free HTTPS certificate for your domain.
@@ -99,7 +116,7 @@ QuantDesk ships with a Docker setup for a public server: the app plus [Caddy](ht
 
 **What the setup does for safety:** HTTPS with automatic certificates and HTTP-to-HTTPS redirects; security headers (content security policy, HSTS, no framing); limits on sign-in attempts (10 per account and 30 per network every 15 minutes), new accounts (5 per network per hour), code tests and live connections; a read-only container that keeps only the needed root permissions, so users' bot code runs as the unprivileged `nobody` user. Docker blocks the sandbox's extra network namespace, so inside Docker the sandbox's network block comes from Python's audit hook (sockets cannot be opened) rather than the operating system.
 
-**Hosting platforms instead of a VPS:** any service that runs a Dockerfile works (Render, Railway, Fly.io). Give it a persistent disk mounted at `/app/data`, set `PUBLIC_URL=https://your-domain` and the variables above, and let the platform handle HTTPS (skip Caddy). Use a single instance: data is stored in one file.
+**Hosting platforms instead of a VPS:** for Render, see "Go live on Render" above. Any other service that runs a Dockerfile works too (Railway, Fly.io). Give it a persistent disk mounted at `/app/data`, set `PUBLIC_URL=https://your-domain` and the variables above, and let the platform handle HTTPS (skip Caddy). Use a single instance: data is stored in one file.
 
 ## Sign in with Google
 
@@ -211,6 +228,7 @@ The same key works on the HTTP API as an `x-api-key` header, a `Bearer` token or
 server/index.js      HTTP API, SSE stream, scheduler, plans
 server/billing.js    Stripe subscriptions: checkout, plan changes, portal, webhooks
 scripts/stripe-setup.mjs  creates Stripe prices, portal and webhook
+render.yaml          Render blueprint (go live at <name>.onrender.com)
 server/auth.js       plans, password hashing, tokens
 server/alpaca.js     real market data feed
 server/brokers.js    users' broker connections: encryption, Alpaca and Binance adapters, sub-account broker

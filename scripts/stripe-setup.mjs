@@ -10,7 +10,7 @@ import { form } from '../server/billing.js';
 
 const KEY = process.env.STRIPE_SECRET_KEY;
 const API = (process.env.STRIPE_API_URL || 'https://api.stripe.com/v1').replace(/\/$/, '');
-const PUBLIC_URL = (process.env.PUBLIC_URL || (process.env.DOMAIN ? `https://${process.env.DOMAIN}` : '')).replace(/\/$/, '');
+const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || (process.env.DOMAIN ? `https://${process.env.DOMAIN}` : '')).replace(/\/$/, '');
 const CURRENCY = (process.env.STRIPE_CURRENCY || 'usd').toLowerCase();
 const EVENTS = ['checkout.session.completed', 'customer.subscription.created', 'customer.subscription.updated', 'customer.subscription.deleted', 'invoice.paid', 'invoice.payment_failed'];
 
